@@ -77,3 +77,11 @@
 ## 四、还没确认的事
 - iPhone 真机的那几项跟 markdown-reader 一样（左边缘右滑、横屏刘海、键盘、外链返回、备份下载/恢复、长按拖文件夹），见那边 PROJECT_STATUS 第四节（含 2026-10-10 新加的：触发区 24px 的手感、分屏时键盘弹出后的大小、键盘弹出时底部那一排按钮会不会被盖住）。
 - 以前留在库里的旧示例（id `sample`、三道概率题）没删，它现在就是一篇普通文档；在 markdown-reader 里点「示例」会打开它（那边只在它是那边的旧默认内容时才升级）。
+
+## 2026-11-01 从 markdown-reader 同步大文档修复（只同步算法部分）
+
+搬了三处平方级算法：`linearWalkTokens`（marked 的 walkTokens，升到 marked 18.1.2 或更新才能删）、`mathBlockExtension.start` 逐行走、`tagBlockDetails` 的换行位置表。
+新旧 `marked.parse` 输出在本机 1037 份 md 和 6000 份随机文档上 0 份不同；1.2 MB 的真实文档解析 2880 → 416 ms。
+
+**分块渲染没有搬**：本站靠 `math-pending` 把正文藏到 MathJax 全部排完才显示，分块要改成逐批排版，公式编号、宏定义的先后都要重新验证，是单独一项设计。
+大文档打开时 MathJax 排版仍是一次做完。做之前先量排版占多少，细节看 markdown-reader 的 PROJECT_STATUS 第二节第 17 条。

@@ -502,6 +502,40 @@
     <script>
         const { markedHighlight } = globalThis.markedHighlight;
 
+        // ================= marked 15 的 walkTokens 改成线性 =================
+        // 2026-10-30 打开 2.6 MB 的文档卡 4 秒，CPU 采样里 walkTokens 自己就占了 1.0~1.3 秒。
+        // 原因在 marked 15.0.12 源码：每走过一个节点都 `values = values.concat(...)`，把已经攒下的结果整份复制一遍，
+        // n 个节点就复制 1+2+…+n 次，是 O(n²)——文档大一倍，这一步慢四倍。
+        // 官方到 18.1.2 才改成逐个 push（jsDelivr 上的源码核对过：16.0.0、16.4.2、17.0.0、18.0.0 还是 concat），
+        // 下面照 18.1.2 的写法在钉死的 15.0.12 上打同样的补丁：返回的数组内容、顺序跟原来一模一样，只是不再反复复制。
+        // 以后整组升级 marked 时，**只有升到 18.1.2 或更新**这段才可以删；升到 16、17 删掉的话平方级会原样回来。
+        (function linearWalkTokens() {
+            const proto = marked.Marked && marked.Marked.prototype;
+            if (!proto || typeof proto.walkTokens !== 'function') return;
+            const pushAll = (out, v) => { if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) out.push(v[i]); } else out.push(v); };
+            proto.walkTokens = function (tokens, callback) {
+                const values = [];
+                for (const token of tokens) {
+                    pushAll(values, callback.call(this, token));
+                    switch (token.type) {
+                        case 'table':
+                            for (const cell of token.header) pushAll(values, this.walkTokens(cell.tokens, callback));
+                            for (const row of token.rows) for (const cell of row) pushAll(values, this.walkTokens(cell.tokens, callback));
+                            break;
+                        case 'list':
+                            pushAll(values, this.walkTokens(token.items, callback));
+                            break;
+                        default: {
+                            const childTokens = this.defaults.extensions && this.defaults.extensions.childTokens && this.defaults.extensions.childTokens[token.type];
+                            if (childTokens) childTokens.forEach(k => pushAll(values, this.walkTokens(token[k].flat(Infinity), callback)));
+                            else if (token.tokens) pushAll(values, this.walkTokens(token.tokens, callback));
+                        }
+                    }
+                }
+                return values;
+            };
+        })();
+
         // 判断一段内容更像正文而不是数学：花括号里的东西（\text{其他}、\frac{甲}{乙}）
         // 是合法的公式内容，由内向外逐层剥掉之后，外面若还剩中文/全角标点，那就是正文。
         // 金额误配对（"$5 和 $"）和被转义的方括号（"\[这是方括号\]"）都靠这条识别。
@@ -585,20 +619,65 @@
         const mathBlockExtension = {
             name: 'mathBlock',
             level: 'block',
+            // 2026-10-30 改：只在「接下来这一段」里找。
+            // 原来用正则从当前位置一直扫到全文末尾，而 marked 每认一个段落就调一次 start()：段落数 × 全文长度，平方级。
+            // 2.6 MB 的文档光这一条正则就花 250 ms，大十倍就是 25 秒。
+            // start() 的返回值只用来截断接下来这一段（marked 用它切出 cutSrc 再认段落），所以只需看这一段：
+            //   · 这一段到哪结束，直接用 marked 自己认段落的那条正则量（marked 紧接着本来就要跑它，代价跟段落一样长）；
+            //   · 在「这一段 + 紧跟的空行」这个窗口里，把原来的找法原样跑一遍——判据一字不改，只是不再往窗口外找。
+            // 窗口外的候选原来也会返回，但截在段落结束之后，切出来的段落一样（tests/bigdoc.cjs 新旧逐字对比 + 随机对比）。
+            // 注意 marked 的段落正则只把「全是空格」的行当空行，带 tab 的空白行算段落续行，所以窗口里可能有好几处
+            // 「$$ 后跟空白行」，不能只看最后一行（第二版就是只看最后一行，审查查出 $$ 后面跟 tab 空白行的公式不再识别）。
+            // 不在顶层（列表项里面）时 marked 根本不认段落、用不上返回值，直接 -1。
+            // 第一版只找「第一个空行」，全文没有空行的文档又会一直扫到文末（tests/bigdoc.cjs 的 noblank 量出来卡 400 ms）。
+            //
+            // 2026-10-31 第三版：逐行往下走，碰到「通过判据的 $$ 开头」或者「段落结束」任一个就停。
+            // 第二版先用段落正则量出整段多长再找；可 marked 15 不把带 tab 的空白行当空行，那种文档一段能有几 MB，
+            // 每个 $$ 处截一次、下一次又从头量到段落末尾，还是平方级（第二轮审查查出）。现在每次的代价是「走到下一个停点」的距离。
+            // 判据跟 3fd2505 版一字不差（tests/bigdoc.cjs 有新旧写法的随机对比，池子里带 tab 空白行）：
+            //   · 候选：一行只有 $$（前后可有空白），下一行只有空白、而且下一行后面还有换行；
+            //   · 往前数到上一个「空白行」为止有几个 $$，奇数个说明它是在给前面的公式收尾，跳过；
+            //   · matchMathBlock 配得上才算。
+            // 「这一行还在不在段落里」用 marked 自己的段落正则判：拿「x + 换行 + 这一行和后面两行」去配，配得到这一行就是续行
+            // （段落正则的打断条件最多往后看两行：表格要看表头和分隔线）。
             start(src) {
-                const re = /(?:^|\n)[ \t]*\$\$[ \t]*\n[ \t]*\n/g;
-                let m;
-                while ((m = re.exec(src))) {
-                    const at = m.index + m[0].indexOf('$$');
-                    re.lastIndex = m.index + 1;
-                    const parts = src.slice(0, at).split(/\n[ \t]*\n/);
-                    let n = (parts[parts.length - 1].match(/\$\$/g) || []).length;
-                    // marked 调 start() 时传的是去掉第一个字符的 src：这一段开头的「$$」只剩一个「$」，补上
-                    if (parts.length === 1 && /^\$(?!\$)/.test(src)) n++;
-                    if (n % 2 === 1) continue; // 前面的公式的结尾
-                    if (matchMathBlock(src.slice(at))) return at;
+                if (!this.lexer.state.top) return -1;
+                const PARA = this.lexer.tokenizer.rules.block.paragraph;
+                const lineEnd = (p) => { const e = src.indexOf('\n', p); return e === -1 ? src.length : e; };
+                // marked 传进来的是去掉第一个字符的 src：要是那一行本来只有一个字，开头就是换行，段落从下一行算起
+                let ls = src.charCodeAt(0) === 10 ? 1 : 0;
+                let le = lineEnd(ls);
+                if (le === ls) return -1;                         // 段落第一行是空的：段落正则配不上，原来也是 -1
+                const DD = /^[ \t]*\$\$[ \t]*$/, WS = /^[ \t]*$/;
+                // n：从上一个空白行之后到这一行之前有几个 $$。sawSep：前面出现过空白行没有（3fd2505 版的 parts.length > 1）
+                let n = 0, sawSep = false;
+                for (;;) {
+                    const line = src.slice(ls, le);
+                    const hasNext = le < src.length;
+                    const ns = le + 1, ne = hasNext ? lineEnd(ns) : le;
+                    // ① 这一行是不是通过判据的公式开头
+                    if (hasNext && ne < src.length && DD.test(line) && WS.test(src.slice(ns, ne))) {
+                        let k = n;
+                        if (!sawSep && /^\$(?!\$)/.test(src)) k++;     // 这一段开头的「$$」被 marked 截掉了一个 $，补上
+                        const at = ls + line.indexOf('$$');
+                        if (k % 2 === 0 && matchMathBlock(src.slice(at))) return at;
+                    }
+                    // 这一行的 $$ 计入；空白行（前面有换行、后面也有换行）把计数清零
+                    if (ls > 0 && hasNext && WS.test(line)) { n = 0; sawSep = true; }
+                    else { const c = line.match(/\$\$/g); if (c) n += c.length; }
+                    // ② 下一行还在不在段落里
+                    if (!hasNext) return -1;
+                    let probeEnd = ne;
+                    for (let t = 0; t < 2 && probeEnd < src.length; t++) probeEnd = lineEnd(probeEnd + 1);
+                    if (probeEnd < src.length) probeEnd++;
+                    const m = PARA.exec('x\n' + src.slice(ns, probeEnd));
+                    if (!m || m[0].length < 2 + (ne - ns)) {
+                        // 段落到这一行为止。段落结束后紧跟的那一行（空白行、或打断段落的行）不会是候选：
+                        // 候选的下一行必须是空白行，而空白行……正是在上面 ① 里随前一行一起看过了
+                        return -1;
+                    }
+                    ls = ns; le = ne;
                 }
-                return -1;
             },
             tokenizer(src) {
                 const match = matchMathBlock(src);
@@ -2416,6 +2495,11 @@
             // 按 raw 在源码里的出现位置定位每个列表项。cursor 是"从哪里开始往后找"的游标，
             // 必须严格随文档顺序推进——否则内容完全相同的两行（判断题这种高度重复的文档里
             // 很常见）会被一起匹配到最前面那一处，行号全部算错。
+            // 第几个字 → 第几行：先记下每个换行符的位置，再二分查找（2026-10-30 改）。
+            // 原来每个列表项都 src.slice(0, idx).match(/\n/g) 从文首数一遍，列表项数 × 全文长度，大文档编辑时是平方级。
+            const newlines = [];
+            for (let i = src.indexOf('\n'); i !== -1; i = src.indexOf('\n', i + 1)) newlines.push(i);
+            const lineOf = (idx) => { let lo = 0, hi = newlines.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (newlines[mid] < idx) lo = mid + 1; else hi = mid; } return lo; };
             function tagList(items, listEl, listOffset) {
                 let cursor = listOffset;
                 items.forEach((item, j) => {
@@ -2424,7 +2508,7 @@
                     if (idx === -1) idx = cursor;
                     const li = listEl.children[j];
                     if (li && li.tagName === 'LI') {
-                        li.dataset.startLine = (src.slice(0, idx).match(/\n/g) || []).length;
+                        li.dataset.startLine = lineOf(idx);
                         // 嵌套列表：item.tokens 里 type==='list' 的那些，按顺序对应这个 li 底下的 ul/ol
                         const nestedEls = Array.from(li.children).filter(c => c.tagName === 'UL' || c.tagName === 'OL');
                         (item.tokens || []).filter(t => t.type === 'list').forEach((nt, k) => {
