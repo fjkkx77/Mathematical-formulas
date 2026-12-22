@@ -1,20 +1,40 @@
 # 数学公式阅读器（Mathematical-formulas）现状与交接
 
 > 给下一次接手的人（包括换了会话的 Claude）。改这个仓库之前先读这份；改完如果改变了下面写的任何一条，回来更新。
-> 最后更新：2026-10-24（编辑页也有目录，见第二节第 12 条；同日顶栏标题按窗口居中，见第 11 条）；2026-10-23（MathJax 加 ui/safe，见第二节第 2 条）；更早 2026-10-18（修行间公式吞正文的漏洞，见第二节第 1 条）
+> 最后更新 2026-12-22。原有决策和历史测量保留在下方，当前入口见本节。
+
+## 当前状态
+
+2026-12-22 更新。两站沿用 GitHub Pages 分支根目录。入口 index.html 配合根目录脚本、library.css 和 vendor/，不再依赖第三方 CDN。不要单独发布首页。改完资源执行 node tests/cache.cjs --write，再用 node tests/cache.cjs 核对清单。
+- 两站在同一浏览器、同一网站来源下共用 IndexedDB 数据库 md-reader-library。database.js 初次迁移核对文档、正文、分类和数量，保留 localStorage 的 md-pro-db 原文。旧页面后续写入不会自动覆盖新版。遇到提示，从备份菜单下载旧库，核对后合并。切换设备不会同步。升级前先在旧窗口保存并导出，关闭两站的旧页面后重新打开。
+- 文档变更用 await mutateDB，事务核对库版本。正文版本独立于标题和分类。edit.js 按窗口保存草稿，旧草稿与新版冲突时只允许另存。新建未保存的草稿也可从首页更多菜单找回。保留明确放弃和意外离开的区别。
+- backup.js 支持 JSON 和带附件的 .mdrb。替换前保留最近一次文档库副本，合并分别比较正文时间 timestamp 与名称、分类、标签等的修改时间 metaAt。旧格式缺少 metaAt 时依次参考 modified、timestamp。同一字段组时间相同保留本机值。导出包含当前文档、分类及关联图片，草稿、历史、回收站和暂停任务不在导出范围。清网站数据可能丢失这些内容。重要文档请独立备份。
+- files.js 支持临时打开、批量和文件夹导入。后台检索 search.js，后台线程不可用时仍逐段扫描到文件末尾，分类、筛选、键盘和文内查找 home.js。正文和附件按需读取。索引可重建，完整短文直接使用摘要。首页只绘制视口附近的文档行。Ctrl/⌘+K 搜文档，阅读时 Ctrl/⌘+F 文内查找。
+- render.js 与 engine.js 负责完整解析或分批排版，简单长表格和尾部脚注单独处理。只在安全的单段编辑时局部更新。复杂编辑仍会整篇预览。生成 HTML 必须使用 marked.parse 和 DOMPurify。长表格的简单等列行可克隆净化后的结构并只填 textContent。脚注、宏、跨章节引用和公式编号需按具体文档核验。
+- 超过 12 MiB 或连续 512 KiB 无空白 ASCII 内容用 stream.js 分页看只读源码。outline.js 扫描标题，最多列出一万项。文档库搜索可定位到命中页，文内查找限当前页。不宣称任意大小都能完整排版或编辑。浏览器拒存二进制时，单篇文件可临时阅读，整批暂存与附件恢复会给出提示。
+- sw.js 按站点子路径隔离离线缓存。联网完成首次缓存后可离线打开，图表及非核心语言包需先在线使用一次。文档、外部图片不进入离线资源清单。更新后关闭该站所有旧标签再打开，避免运行旧缓存。
+- 恢复部署要保留两站版本配套。如需回退，先导出新版库并保留网站数据，再在独立分支恢复两站原代码并处理已注册的离线缓存。旧版无法直接读新版库或 .mdrb，禁止清库解决版本差异。
+- 待实机核对 iPhone 14 Pro、XS、安卓的键盘、文件选择、下载、后台回收和主屏幕。现有浏览器模拟与短时循环不证明长期稳定。没有使用真实个人文档或线上并发压测。
 
 ## 一、基本事实
 - 线上：https://fjkkx77.github.io/Mathematical-formulas/ ，GitHub Pages 发 **`master` 分支**（不是 main），push 就是上线。
-- 整个应用就是一个 `index.html`（工作区 CRLF，仓库里存 LF，脚本改它时注意）。第三方库全从 CDN 加载、全部钉死版本。
 - 它是 markdown-reader 的姊妹站：结构同源，但**公式走 MathJax（按需加载）**，有自己的 `$` 扩展、金额防护、四种定界符；没有代码行号。
-- 测试：`MDR_PROXY=http://127.0.0.1:8800 node tests/verify.cjs`（真实 headless Chrome，手机 390 + 电脑 1280，246 条，2026-10-24）。
-  测旧版本（A/B）时加 `MDR_LEGACY=1`（旧版没有新变量，严格的就绪判断等不到）。
-  `node tests/verify.cjs <目录>` 测别的目录里的 index.html（拿旧版做 A/B）；`ONLY=正则` 只跑名字匹配的用例。
-  测试是从 markdown-reader 那边移植的，去掉了 KaTeX / 代码行号，加了本站特有的公式用例。
+
+## 测试与复核
+
+在仓库根目录运行。通用脚本需要 Playwright 和独立浏览器，可用 MDR_PLAYWRIGHT 指向本机模块。WK 可指定 WebKit 可执行文件。相同目录下各脚本都通过本机回环地址用隔离浏览器测试。浏览器验证和性能对照分开跑，避免互相干扰。
+
+- node tests/verify.cjs 覆盖手机、桌面、编辑、草稿、目录和原有交互。ONLY 环境变量可筛选用例，测试访问旧版外部资源时将 MDR_PROXY 从当前 HTTPS_PROXY 传入。
+- node tests/recheck.cjs 核对换入长文、未变节点、表格对照、折叠块和连字后的高亮。node tests/mergecheck.cjs 用独立浏览器复测旧库迁移及两种相反的合并顺序。node tests/fallback.cjs 禁用后台线程再查文件末页。
+- node tests/browser.cjs 检查第一章、预览、嵌套链接、换行、跨格式检索和 6 MiB 文件。node tests/library.cjs 检查改名后索引、选择范围、回收站、草稿失败与恢复。
+- node tests/cross.cjs 检查异常备份、替换快照、窗口冲突、附件及 128 MiB 文件。两站相邻时从父目录运行 node markdown-reader/tests/cross.cjs . markdown-reader Mathematical-formulas 检查跨站写入。
+- node tests/edge.cjs 检查加载失败重试、暂停续传、搜索跨页和离开清理。node tests/cycle.cjs 核对四十次开关后的元素、监听、预览和取消。node tests/offline.cjs 检查断网重开。
+- node tests/screen.cjs 核对 320、390、430、768、1280 以及结果跳转。node tests/compare.cjs 使用 tests/spec.json 执行固定 464 个 CommonMark 结构对照和长文、表格、公式测试。排除原始 HTML、图片等与扩展或净化冲突的样本。结构差异包含换行和扩展，不等于缺陷数。
+- node tests/perf.cjs 用合成短文测试一万和十万篇。dur 为写入时间，ready 从开始写入算到索引就绪。这个测量包含浏览器开销，不能外推到长文库或真实手机。
 
 ## 二、改之前必须知道的约束
 1. **公式**：`$`、`$$` 不是 MathJax 认的，是 `mathExtension` / `mathBlockExtension` 转成 `\(...\)` `\[...\]` 的；
-   `docHasMath()` 决定加不加载 MathJax，加新定界符漏改它会静默不渲染；金额防护（`looksLikeProse` + 「闭合 $ 后紧跟数字」）
+   `render.js 中的 typeset()` 决定加不加载 MathJax，加新定界符漏改它会静默不渲染；金额防护（`looksLikeProse` + 「闭合 $ 后紧跟数字」）
    是用户踩坑换来的，不许简单删。详见记忆库 `project_math_formulas_site.md`。
    **`mathBlockExtension.start()` 要分清开头和结尾的 `$$`**（2026-10-18 修）：多行公式的结尾 `$$` 后面常跟空行，原来被当成新公式的开头，
    跟下面隔空行公式的开头配成一对，把中间的正文吞成公式。现在数「这一段里前面有几个 `$$`」，奇数个就是结尾、跳过
@@ -27,8 +47,7 @@
    公式「哪些算公式」的规则 2026-10-23 起三个站一字一样（markdown-reader、MyKnowledgeBase 照本站对齐），改规则要三站一起改。
 3. **改文档库一律走 `mutateDB(fn)`**（在最新的库上改一处再存），换文档一律走 `openDoc` / `confirmLeaveEdit`，
    页面里不用原生 alert/confirm/prompt（测试会扫源码）。这三条跟 markdown-reader 完全一样，那边 PROJECT_STATUS 第二节有细节。
-4. **跟 markdown-reader 共用存储**：`md-pro-db`（文档库）、`md-theme`、`md-font-scale`、`md-pro-sort` 是同一份；
-   2026-10-09 新加的键里，草稿 `mdr-draft:<id>`、`mdr-theme-choice`、`mdr-theme-migrated`、`mdr-toc-hidden`、`mdr-last-export` 两站共用；
+4. **与 markdown-reader 共用文档库**。新正文和草稿在 IndexedDB，旧版 mdr-draft:<id> 仍会被识别。主题、字号和侧栏排序沿用旧键。
    **「读到哪」`mf-read-pos`、「上次看的哪篇」`mf-last-doc` 本站单独记**（公式排版不同，同一篇两站高度不一样）。
    示例文档 id 是 `sample-math`（markdown-reader 的是 `sample`，原来两站点「示例」会互相覆盖）。
 5. **每次打开都是首页**，「接着上次读」只做成按钮（首页「继续阅读」+ 底部「回到上次读到的位置」），不许改成自动跳（用户 2026-10-09 定）。
@@ -72,7 +91,7 @@
 ### 同步后又跑了一轮 /code-review
 10 处，都修了（多数是两站共用代码，markdown-reader 同步修）：数据损坏下载后要确认存好、「回到上次位置」用显示时的位置、共用草稿只自动删本页写的、
 离开编辑页不再渲染预览、弹框里 Ctrl+S、弹框淡出不挡点击、null 条目、存一次少解析几遍库、目录开关的打开底色（本站原来缺这条样式）、
-**MathJax 排版排队一次只跑一个**（本站特有，见 mathTypesetQueue）。
+**MathJax 排版排队一次只跑一个**（本站特有，见 render.js 的 mathQueue）。
 
 ## 四、还没确认的事
 - iPhone 真机的那几项跟 markdown-reader 一样（左边缘右滑、横屏刘海、键盘、外链返回、备份下载/恢复、长按拖文件夹），见那边 PROJECT_STATUS 第四节（含 2026-10-10 新加的：触发区 24px 的手感、分屏时键盘弹出后的大小、键盘弹出时底部那一排按钮会不会被盖住）。
@@ -83,5 +102,37 @@
 搬了三处平方级算法：`linearWalkTokens`（marked 的 walkTokens，升到 marked 18.1.2 或更新才能删）、`mathBlockExtension.start` 逐行走、`tagBlockDetails` 的换行位置表。
 新旧 `marked.parse` 输出在本机 1037 份 md 和 6000 份随机文档上 0 份不同；1.2 MB 的真实文档解析 2880 → 416 ms。
 
-**分块渲染没有搬**：本站靠 `math-pending` 把正文藏到 MathJax 全部排完才显示，分块要改成逐批排版，公式编号、宏定义的先后都要重新验证，是单独一项设计。
-大文档打开时 MathJax 排版仍是一次做完。做之前先量排版占多少，细节看 markdown-reader 的 PROJECT_STATUS 第二节第 17 条。
+2026-11-01 当时只同步了算法，未同步分块。2026-12-22 两站均使用 engine.js，数学站使用独立 MathJax 排版队列。
+
+## 2026-12-22 文档库与阅读引擎升级
+
+本次在 Markdown 3c7037e 与数学站 a71f612 基础上同步更新。保留各站的公式引擎、示例编号和独立阅读位置。更新测试服务器以载入多文件站点，版本检查改用实际加载路径和发行包内容。离开页面清除隐藏正文，所以读图与编辑预览分别在可见时检查。
+
+- Chromium 隔离环境测试了迁移、重复编号拒绝、跨站冲突、旧草稿另存、替换前副本、附件恢复、回收站、改名索引、批量选择、暂停续导、断网重开、128 MiB 末章跳转及 40 次阅读循环。WebKit 模拟验证了六项基本对照，在拒绝二进制入库的环境下只保证临时阅读。
+- 464 个样本的同口径对照中，两站各有 76 项旧结构差异。新版剩 74 项，修正 96 和 512，未新增差异。这组比较与此前审查的 466 项筛选口径不同。
+- 同一批合成短文在两站写入到索引就绪约 4.8 秒（一万篇）。从一万扩至十万篇约 153 和 171 秒。索引就绪后全部命中的三轮中位数依次为 143 / 150 毫秒（一万）和 1165 / 1114 毫秒（十万）。手机真机速度待测。
+- 12000 行表格分批展示，先看到开头再补完整表。首批和整篇耗时要分别复核。公式密集的文档、长表、全量预览和跨窗口整篇换入仍有长任务，不能保证每份文档都比以前更快。
+- 收尾复测发现两站的合并操作会让较晚的改名带回较早的正文。合并前先比较各字段组的时间，旧库样本刷新后正文、分类、标签、版本和历史逐项核对通过。另修正检索连字后偏移、后台线程不可用时只查前 1 MiB、超大文档释放与下一篇排版共用一个长任务的问题。
+- 中断前常规测试之后再次运行 Chromium 回归。Markdown 站 243 条、数学站 247 条通过。12,000 行纯文本表格本机单轮首批约 39 / 42 毫秒，整表约 1128 / 1157 毫秒，首屏采用有内容的浏览器帧计时。含公式、复杂行和不同硬件的速度不能由此推断。
+
+### 版本回退
+
+旧代码基线为 a71f612。不要删除浏览器数据。应首先导出新库和未保存文稿。旧站只识别旧存储，回退代码不会把新库转换回旧格式。优先用后续修复保留新库访问能力。
+
+紧急恢复界面时，在从最新 master 建立的干净独立工作树中执行下列命令。仅限本次升级仍是分支最新改动时使用，否则先审查后续差异。另一站也须对照其交接同步处理。
+
+~~~powershell
+git restore --source=a71f612 --staged --worktree -- .
+git diff --cached --stat
+~~~
+
+提交前给旧入口附带同路径 sw.js，让已注册的缓存退出。脚本只清理本站自己的静态缓存。核对变更、重新测试后按原分支正常提交和推送，关闭旧标签再打开。已有新版数据仍留在 IndexedDB，恢复新版后请检查旧窗口另存的数据。
+
+~~~js
+self.addEventListener('install', event => event.waitUntil(self.skipWaiting()))
+self.addEventListener('activate', event => event.waitUntil((async () => {
+  const key = 'reader-shell-' + new URL('./', self.location.href).pathname + '-'
+  for (const k of await caches.keys()) if (k.startsWith(key)) await caches.delete(k)
+  await self.registration.unregister()
+})()))
+~~~

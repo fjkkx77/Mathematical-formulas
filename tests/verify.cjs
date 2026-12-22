@@ -3,13 +3,13 @@
 // 去掉了本站没有的（KaTeX、代码行号），加了本站特有的（MathJax 按需加载、四种公式定界符、金额防护）。
 //
 // 用法（在仓库根目录）：
-//   MDR_PROXY=http://127.0.0.1:8800 node tests/verify.cjs            # 测仓库里的 index.html
-//   MDR_PROXY=http://127.0.0.1:8800 node tests/verify.cjs <目录>     # 测别的目录里的 index.html（比如旧版本，做 A/B）
-// 页面的库全从国外 CDN 加载，headless Chrome 不走系统代理，所以要 MDR_PROXY。
-// 每条用例开始前清空 localStorage，用例之间互不影响。退出码：全部通过 0，有失败 1。
+//   node tests/verify.cjs            # 测仓库里的 index.html
+//   node tests/verify.cjs <目录>     # 测别的目录里的 index.html（比如旧版本，做 A/B）
+// 当前资源跟站发布。测试旧版本需用环境中的 HTTPS_PROXY 设置 MDR_PROXY。
+// 每条用例开始前清空隔离环境 IndexedDB 和 localStorage，用例之间互不影响。退出码：全部通过 0，有失败 1。
 //
 // 判据的原则：每条都要能在旧版本上变红（拿 git show 出来的旧 index.html 跑一遍，确认会失败），否则就是装饰。
-const { open, sleep } = require('./lib/cdp.cjs');
+const { open, sleep } = require(process.env.MDR_PLAYWRIGHT?'./lib/pw.cjs':'./lib/cdp.cjs');
 const http = require('http'), fs = require('fs'), path = require('path');
 
 const ROOT = path.resolve(process.argv[2] || path.join(__dirname, '..'));
@@ -32,7 +32,7 @@ function serve(root) {
             if (f !== root && !f.startsWith(root + path.sep)) { s.writeHead(403); return s.end('403'); }
             fs.readFile(f, (e, d) => {
                 if (e) { s.writeHead(404); return s.end('404'); }
-                s.writeHead(200, { 'content-type': f.endsWith('.html') ? 'text/html; charset=utf-8' : 'application/octet-stream' });
+                s.writeHead(200, { 'content-type': f.endsWith('.html') ? 'text/html; charset=utf-8' : f.endsWith('.css')?'text/css':f.endsWith('.js')?'application/javascript':'application/octet-stream' });
                 s.end(d);
             });
         }).listen(0, '127.0.0.1', () => res(srv));
@@ -59,12 +59,13 @@ const INSTRUMENT = `(() => {
 })()`;
 
 let BASE = '';
+async function clearDB(c){await c.send('Storage.clearDataForOrigin',{origin:new URL(BASE).origin,storageTypes:'indexeddb'})}
 async function reset(c, setupJs) {
     await c.goto(BASE);
-    await c.ev(`localStorage.clear(); ${setupJs || ''}; true`);
+    await clearDB(c); await c.ev(`localStorage.clear(); ${setupJs || ''}; true`);
     await c.goto(BASE);
     // MDR_LEGACY=1：测旧版本（A/B）时用宽松的就绪判断——旧版没有 drawerOpen / themeChoice 这些变量
-    const ready = process.env.MDR_LEGACY ? "typeof switchState === 'function' && !!window.mermaid && document.readyState === 'complete'" : "typeof switchState === 'function' && !!window.mermaid && typeof drawerOpen === 'boolean' && typeof themeChoice !== 'undefined' && document.getElementById('view-home') && !document.getElementById('view-home').classList.contains('hidden')";
+    const ready = process.env.MDR_LEGACY ? 'typeof switchState === "function" && document.readyState === "complete"' : '!!window.libraryLoaded';
     const ok = await waitFor(c, ready, 30000);
     if (!ok) throw new Error('页面没准备好');
     await c.ev(INSTRUMENT);
@@ -75,7 +76,9 @@ function dbJs(files, folders) {
     const db = { folders: [{ id: 'root', name: '默认文件夹', isOpen: true }, ...(folders || [])], files: files.map((f, i) => ({ timestamp: 1700000000000 + i * 1000, isPinned: false, folderId: 'root', ...f })) };
     return `localStorage.setItem('md-pro-db', ${J(JSON.stringify(db))})`;
 }
-const getDB = c => c.ev("JSON.parse(localStorage.getItem('md-pro-db'))");
+// Compare vendored files against the pinned npm releases, regardless of checkout line endings.
+const pinned=(pathName,hash)=>require('node:crypto').createHash('sha256').update(fs.readFileSync(path.join(ROOT,'vendor',pathName),'utf8').replace(/\r\n/g,'\n')).digest('hex').toUpperCase()===hash;
+const getDB = c => c.ev("snapshot()");
 async function dlgShown(c, ms = 3000) { return waitFor(c, "(() => { const o = document.querySelector('.dlg-overlay.show'); return o ? { title: (o.querySelector('.dlg-title')||{}).textContent || '', msg: (o.querySelector('.dlg-msg')||{}).textContent || '', btns: [...o.querySelectorAll('.dlg-btn')].map(b => b.textContent) } : null; })()", ms); }
 async function dlgClick(c, text) {
     const d = await dlgShown(c);
@@ -116,16 +119,16 @@ async function caseRun(name, fn) {
         await reset(m, dbJs([{ id: 'x', title: 'poc', content: poc }]));
         await openFromDrawer(m, 'poc');
         await sleep(3000);
+        check('阅读时图表已显示',await waitFor(m,"!!document.querySelector('#reader-content .mermaid svg')"));
         const x1 = await m.ev('window.__xss1 || 0');
         check('阅读页：onerror 没有执行', x1 === 0, { __xss1: x1 });
         await m.ev("switchState('edit')"); await m.ev("setEditTab('preview')"); await sleep(3000);
         const x2 = await m.ev('window.__xss1 || 0');
         check('编辑预览：onerror 也没有执行', x2 === 0, { __xss1: x2 });
-        check('图正常画出来了（不是被报错挡住才「安全」的）', await m.ev("!!document.querySelector('#reader-content .mermaid svg')"));
-        const scriptVer = await m.ev("[...document.scripts].map(s => s.src).find(s => s.includes('mermaid@'))");
-        check('Mermaid 版本是 10.9.8', /mermaid@10\.9\.8\//.test(scriptVer), scriptVer);
-        const mj = await m.ev("([...document.scripts].map(s => s.src).find(s => s.includes('mathjax@')) || '')");
-        check('MathJax 钉死在 3.2.2（这篇里有 $$，会按需加载）', /mathjax@3\.2\.2\//.test(mj), mj);
+        check('图正常画出来了（不是被报错挡住才「安全」的）', await m.ev("!!document.querySelector('#editor-preview .mermaid svg') && !readerContent.childElementCount"));
+        const scriptVer = await m.ev("[...document.scripts].map(s => s.src).find(s => s.includes('/vendor/mermaid/'))");
+        check('Mermaid 版本是 10.9.8', scriptVer?.endsWith('/vendor/mermaid/dist/mermaid.min.js')&&pinned('mermaid/dist/mermaid.min.js','8D607D7EF1D077A8AA202E18E62212BFA992C68BFEABC5CF45D51A128FE6675D'), scriptVer);
+        check('只有图表内部的公式标记时不加载数学排版',await m.ev("![...document.scripts].some(s=>s.src.includes('/vendor/mathjax/'))"));
         const dv = await m.ev('DOMPurify.version'); check('DOMPurify 版本是 3.4.16', dv === '3.4.16', dv);
     });
 
@@ -208,17 +211,17 @@ async function caseRun(name, fn) {
         await m.ev("document.getElementById('btn-hamburger').click()"); await sleep(300);
         await m.ev("document.getElementById('menu-backup').click()"); await sleep(400);
         await m.ev("[...document.querySelectorAll('#action-menu .action-item')].find(e => e.textContent.includes('导出全部')).click()"); await sleep(400);
-        const dl = await m.ev('window.__dl');
+        await waitFor(m,'window.__dl.length');const dl = await m.ev('window.__dl');
         const backup = dl.length ? await m.ev(`fetch(${J(dl[0].href)}).then(r => r.text())`) : '';
         let parsed = null; try { parsed = JSON.parse(backup); } catch (_) {}
         check('导出全部：下载了一个 .json 备份，里面有 2 篇文档和文件夹', dl.length === 1 && /\.json$/.test(dl[0].name) && parsed && parsed.db.files.length === 2 && parsed.db.folders.some(f => f.id === 'f1'), dl[0] && dl[0].name);
         // 下载单篇
         await m.ev(`[...document.querySelectorAll('#history-list .history-item')].find(e => e.textContent.includes('乙')).querySelector('.history-more-btn').click()`); await sleep(400);
         await m.ev("[...document.querySelectorAll('#action-menu .action-item')].find(e => e.textContent.includes('下载为')).click()"); await sleep(300);
-        const dl2 = await m.ev('window.__dl');
+        await waitFor(m,'window.__dl.length>1');const dl2 = await m.ev('window.__dl');
         check('单篇下载为 .md，文件名里的非法字符换掉了', dl2.length === 2 && dl2[1].name === '乙_斜杠_名.md', dl2[1] && dl2[1].name);
         // 恢复：先删掉甲、改乙，再合并恢复
-        await m.ev("mutateDB(db => { db.files = db.files.filter(f => f.id !== 'a'); db.files.find(f => f.id === 'b').content = '# 乙 新改的'; db.files.find(f => f.id === 'b').timestamp = Date.now() + 100000; })");
+        await m.ev("mutateDB(db => { db.files.splice(db.files.findIndex(f=>f.id==='a'),1); db.files.find(f => f.id === 'b').content = '# 乙 新改的'; db.files.find(f => f.id === 'b').timestamp = Date.now() + 100000; })");
         await m.ev(`(() => { const f = new File([${J(backup)}], 'backup.json', { type: 'application/json' }); const dt = new DataTransfer(); dt.items.add(f); const i = document.getElementById('file-restore'); i.files = dt.files; i.dispatchEvent(new Event('change')); })()`);
         const d = await dlgShown(m);
         check('恢复前先问「合并 / 替换全部」', d && d.btns.includes('合并') && d.btns.includes('替换全部'), d);
@@ -246,6 +249,8 @@ async function caseRun(name, fn) {
         const long = '$$' + Array.from({ length: 60 }, (_, i) => `x_{${i}}^2`).join('+') + '$$';
         await reset(m, dbJs([{ id: 'a', title: '公式', content: '# 公式\n\n' + long + '\n\n正文' }]));
         await openFromDrawer(m, '公式'); await waitFor(m, "!!document.querySelector('#reader-content mjx-container')", 20000); await sleep(500);
+        const mj = await m.ev("([...document.scripts].map(s => s.src).find(s => s.includes('/vendor/mathjax/')) || '')");
+        check('MathJax 钉死在 3.2.2（实际长公式按需加载）', mj.endsWith('/vendor/mathjax/es5/tex-chtml.js')&&pinned('mathjax/es5/tex-chtml.js','0A6DED5ABBCE13331658DD239F34382ABD06492C74B71B61E8CAA8112EC55FA5'), mj);
         const r = await m.ev("({ sw: document.getElementById('view-read').scrollWidth, cw: document.getElementById('view-read').clientWidth, kd: (() => { const k = document.querySelector('#reader-content .math-display'); return k ? [k.scrollWidth, k.clientWidth, getComputedStyle(k).overflowX] : null; })() })");
         check('阅读区没有横向溢出', r.sw <= r.cw, r);
         check('公式在自己的框里能左右滑', r.kd && r.kd[0] > r.kd[1] && r.kd[2] === 'auto', r.kd);
@@ -312,7 +317,7 @@ async function caseRun(name, fn) {
         await reset(m, dbJs([{ id: 'a', title: '甲', content: '# 甲\n旧' }]));
         await openFromDrawer(m, '甲'); await sleep(500);
         await m.ev("switchState('edit')"); await sleep(400);
-        await m.ev("window.__full = true; const _set = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) { if (window.__full && k === 'md-pro-db') throw new DOMException('full', 'QuotaExceededError'); return _set.call(this, k, v); }");
+        await m.ev("window.__full = true; const _put = IDBObjectStore.prototype.put; IDBObjectStore.prototype.put = function (...args) { if(window.__full&&this.name==='body')throw new DOMException('full','QuotaExceededError');return _put.apply(this,args) };true");
         await m.ev("editorTextarea.value = '# 甲\\n新的没存上'; editorTextarea.dispatchEvent(new Event('input'))");
         m.ev('saveEdit()');
         const d = await dlgShown(m);
@@ -328,10 +333,8 @@ async function caseRun(name, fn) {
         // 导入失败
         await m.ev("switchState('home')"); await sleep(300);
         m.ev("processFileObj(new File(['# 导入的'], '导入.md'))");
-        const d2 = await dlgShown(m);
-        check('导入失败：提示说的是「没有存进来」，不是「还在编辑框里」', d2 && d2.msg.includes('没有存进来'), d2);
-        await dlgClick(m, '好');
-        check('导入失败后停在首页', (await state(m)) === 'home');
+        await waitFor(m,'currentState === "read"');
+        check('导入存储失败，明确临时阅读且原库不变',await m.ev('currentFile.temporary && byId.size===1 && readerContent.innerText.includes("导入的")'));
         await m.ev("window.__full = false");
     });
 
@@ -358,7 +361,7 @@ async function caseRun(name, fn) {
         const label = await m.ev("document.getElementById('home-continue').textContent");
         check('回首页：出现「继续阅读 · 读到 60%」', /继续阅读 · 读到 (59|60|61)%/.test(label) && label.includes('长文'), label);
         // 刷新页面也还是首页
-        await m.goto(BASE); await waitFor(m, "typeof switchState === 'function' && !!window.mermaid && typeof themeChoice !== 'undefined'"); await m.ev(INSTRUMENT);
+        await m.goto(BASE); await waitFor(m, "typeof switchState === 'function' && typeof themeChoice !== 'undefined'"); await m.ev(INSTRUMENT);
         check('刷新后仍是首页（不自动跳）', (await state(m)) === 'home');
         await m.ev("document.querySelector('#home-continue .continue-btn').click()"); await sleep(1200);
         const after = await m.ev("document.getElementById('view-read').scrollTop");
@@ -382,16 +385,16 @@ async function caseRun(name, fn) {
         await m.send('Runtime.evaluate', { expression: "editorTextarea.focus(); editorTextarea.setSelectionRange(editorTextarea.value.length, editorTextarea.value.length)" });
         await m.send('Input.insertText', { text: '\n草稿内容' });
         await sleep(1200);
-        check('停顿后草稿已经存下', !!(await m.ev("localStorage.getItem('mdr-draft:a')")));
+        check('停顿后草稿已经存下', !!(await m.ev("draftsFor('a').then(d=>d.length)")));
         m.beforeunloads.length = 0;
         await m.goto(BASE);
-        check('有未保存修改时离开页面：浏览器会拦一下', m.beforeunloads.includes('beforeunload'), m.beforeunloads); await waitFor(m, "typeof switchState === 'function' && !!window.mermaid && typeof themeChoice !== 'undefined'"); await m.ev(INSTRUMENT);
+        check('有未保存修改时离开页面：浏览器会拦一下', m.beforeunloads.includes('beforeunload'), m.beforeunloads); await waitFor(m, "typeof switchState === 'function' && typeof themeChoice !== 'undefined'"); await m.ev(INSTRUMENT);
         await openFromDrawer(m, '甲'); await sleep(600);
         check('重新打开：阅读页顶部提示有草稿', (await m.ev("document.getElementById('draft-bar-slot').textContent")).includes('未保存的草稿'));
         await m.ev("[...document.querySelectorAll('.draft-bar button')].find(b => b.textContent === '继续编辑').click()"); await sleep(700);
         check('点「继续编辑」：编辑框里是草稿内容', (await m.ev('editorTextarea.value')).includes('草稿内容') && (await m.ev('hasUnsavedEdit()')));
         await m.ev('saveEdit()'); await sleep(600);
-        check('保存后草稿清掉', !(await m.ev("localStorage.getItem('mdr-draft:a')")));
+        check('保存后草稿清掉', !(await m.ev("draftsFor('a').then(d=>d.length)")));
     });
 
     await caseRun('O-6 手机上编辑 / 预览两个标签', async () => {
@@ -609,8 +612,8 @@ async function caseRun(name, fn) {
         await m.ev("switchState('edit')"); await sleep(400);
         await m.ev("editorTextarea.value = '# 甲\\n\\n不要这个'; editorTextarea.dispatchEvent(new Event('input'))"); await sleep(200);
         m.ev("document.getElementById('bar-edit-cancel').click()");
-        const d = await dlgShown(m);
-        check('点「放弃」且有改动：先问', !!d, d);
+        await sleep(350); const d = await dlgShown(m,150);
+        check('明确放弃直接退出',!d && await state(m)==='read',d);
         if (d) { await m.ev("[...document.querySelectorAll('.dlg-overlay.show .dlg-btn')].find(b => /放弃|不保存|丢弃/.test(b.textContent)).click()"); await sleep(700); }
         check('确认后回到阅读，库里还是上次保存的', (await state(m)) === 'read' && (await getDB(m)).files[0].content === '# 甲\n\n存这个', d && d.btns);
     });
@@ -652,7 +655,7 @@ async function caseRun(name, fn) {
 
     await caseRun('P3-17 数据损坏且备份写不进去：如实说明、暂停保存', async () => {
         await m.goto(BASE);
-        await m.ev("localStorage.clear(); localStorage.setItem('md-pro-db', '{坏的 json'); true");
+        await clearDB(m); await m.ev("localStorage.clear(); localStorage.setItem('md-pro-db', '{坏的 json'); true");
         await m.send('Page.addScriptToEvaluateOnNewDocument', { source: "if (location.hash !== '#noblock') { const _s = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) { if (String(k).startsWith('md-pro-db-corrupt-backup')) throw new DOMException('full', 'QuotaExceededError'); return _s.call(this, k, v); }; }" });
         await m.goto(BASE);
         await waitFor(m, "typeof switchState === 'function' && typeof themeChoice !== 'undefined'", 20000);
@@ -670,7 +673,7 @@ async function caseRun(name, fn) {
         try {
             // (2) 已有一份内容不同的旧备份：反复读库，不该每次都再写一份整库副本
             await m3.goto(BASE);
-            await m3.ev("localStorage.clear(); localStorage.setItem('md-pro-db-corrupt-backup', '旧的另一份'); localStorage.setItem('md-pro-db', '{这次坏的'); true");
+            await clearDB(m3); await m3.ev("localStorage.clear(); localStorage.setItem('md-pro-db-corrupt-backup', '旧的另一份'); localStorage.setItem('md-pro-db', '{这次坏的'); true");
             await m3.goto(BASE);
             await waitFor(m3, "typeof switchState === 'function' && typeof drawerOpen === 'boolean' && typeof themeChoice !== 'undefined'", 20000);
             await dlgClick(m3, '稍后');
@@ -678,7 +681,7 @@ async function caseRun(name, fn) {
             const n = await m3.ev("Object.keys(localStorage).filter(k => k.startsWith('md-pro-db-corrupt-backup')).length");
             check('反复读库：只多出 1 份备份（旧的 + 这次的 = 2）', n === 2, n);
             // (1) 备份写不进去 → 下载原始数据 → 之后能正常保存
-            await m3.ev("localStorage.clear(); localStorage.setItem('md-pro-db', '{又坏了'); true");
+            await clearDB(m3); await m3.ev("localStorage.clear(); localStorage.setItem('md-pro-db', '{又坏了'); true");
             await m3.send('Page.addScriptToEvaluateOnNewDocument', { source: "{ const _s = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) { if (String(k).startsWith('md-pro-db-corrupt-backup')) throw new DOMException('full', 'QuotaExceededError'); return _s.call(this, k, v); }; }" });
             await m3.goto(BASE);
             await waitFor(m3, "typeof switchState === 'function' && typeof drawerOpen === 'boolean' && typeof themeChoice !== 'undefined'", 20000);
@@ -687,19 +690,19 @@ async function caseRun(name, fn) {
             await dlgClick(m3, '已经存好');
             check('下载到了原始数据', (await m3.ev('window.__dl.length')) === 1);
             await m3.ev("mutateDB(db => { db.folders.push({ id: 'z', name: '新建的', isOpen: true }); })"); await sleep(300);
-            const after = await m3.ev("(() => { try { return JSON.parse(localStorage.getItem('md-pro-db')).folders.some(f => f.id === 'z'); } catch (e) { return false; } })()");
+            const after = await m3.ev("(() => { try { return getDB().folders.some(f => f.id === 'z'); } catch (e) { return false; } })()");
             const again = await dlgShown(m3, 800);
             check('下载之后保存成功，不再反复弹「数据损坏」', after && !again, { after, again });
             // 损坏 + 没备份上 → 选「稍后」→ 另一个标签页把库修好了 → 这边应该能正常保存了（第三轮复审）
-            await m3.ev("localStorage.setItem('md-pro-db', '{第三次坏'); true");
+            await clearDB(m3); await m3.ev("localStorage.setItem('md-pro-db', '{第三次坏'); true");
             await m3.goto(BASE);
             await waitFor(m3, "typeof switchState === 'function' && typeof drawerOpen === 'boolean' && typeof themeChoice !== 'undefined'", 20000);
             await dlgClick(m3, '稍后');
             await m3.ev(`localStorage.setItem('md-pro-db', ${J(JSON.stringify({ folders: [{ id: 'root', name: '默认文件夹', isOpen: true }], files: [] }))}); true`);
-            await m3.ev("mutateDB(db => { db.folders.push({ id: 'y', name: '修好后建的', isOpen: true }); })"); await sleep(300);
-            const fixed = await m3.ev("(() => { try { return JSON.parse(localStorage.getItem('md-pro-db')).folders.some(f => f.id === 'y'); } catch (e) { return false; } })()");
+            await clearDB(m3);await m3.goto(BASE);await waitFor(m3,'window.libraryLoaded'); await m3.ev("mutateDB(db => { db.folders.push({ id: 'y', name: '修好后建的', isOpen: true }); })"); await sleep(300);
+            const fixed = await m3.ev("(() => { try { return getDB().folders.some(f => f.id === 'y'); } catch (e) { return false; } })()");
             check('别处把库修好后，这边能正常保存、不再弹损坏提示', fixed && !(await dlgShown(m3, 800)), fixed);
-        } finally { m3.close(); }
+        } finally { await m3.close(); }
     });
 
     await caseRun('复审-3 换文档时，上一篇读到的位置不会记到新那篇头上', async () => {
@@ -736,7 +739,7 @@ async function caseRun(name, fn) {
         m.ev("document.getElementById('menu-new').click()");
         await dlgClick(m, '不保存');
         await dlgClick(m, '取消');   // 新建文档的名字框点取消
-        const r = await m.ev("({ st: currentState, draft: !!localStorage.getItem('mdr-draft:a'), val: editorTextarea.value.includes('要留住的修改') })");
+        const r = await m.ev("draftsFor('a').then(ds=>({ st: currentState, draft: !!ds.length, val: editorTextarea.value.includes('要留住的修改') }))");
         check('还在编辑页、修改还在、草稿没被删', r.st === 'edit' && r.val && r.draft, r);
         // 真正离开编辑页时才删草稿
         // 半路放弃之后改动还在：下一次离开必须重新问（2026-10-09 第二轮复审：原来不再问，直接扔掉了改动和草稿）
@@ -745,7 +748,7 @@ async function caseRun(name, fn) {
         check('半路放弃后再离开：仍然先问「有未保存的修改」', asked && asked.title === '有未保存的修改', asked);
         check('关页面也仍然会拦', await m.ev('hasUnsavedEdit()'));
         check('点到了「不保存」', await dlgClick(m, '不保存')); await sleep(600);
-        check('真正离开编辑页后草稿才删掉', !(await m.ev("localStorage.getItem('mdr-draft:a')")) && (await state(m)) === 'read');
+        check('真正离开编辑页后草稿才删掉', !(await m.ev("draftsFor('a').then(d=>d.length)")) && (await state(m)) === 'read');
     });
 
     await caseRun('复审-7 搜索摘要按原文位置截取（前面有变长字符也不歪）', async () => {
@@ -782,7 +785,7 @@ async function caseRun(name, fn) {
         const m4 = await open(390, 844, 2);
         try {
             await m4.goto(BASE);
-            await m4.ev("localStorage.clear(); localStorage.setItem('md-pro-db', '{坏了'); true");
+            await clearDB(m4); await m4.ev("localStorage.clear(); localStorage.setItem('md-pro-db', '{坏了'); true");
             await m4.send('Page.addScriptToEvaluateOnNewDocument', { source: "{ const _s = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) { if (String(k).startsWith('md-pro-db-corrupt-backup')) throw new DOMException('full', 'QuotaExceededError'); return _s.call(this, k, v); }; }" });
             await m4.goto(BASE);
             await waitFor(m4, "typeof switchState === 'function' && typeof themeChoice !== 'undefined'", 20000);
@@ -793,7 +796,7 @@ async function caseRun(name, fn) {
             await dlgClick(m4, '还没有');
             await m4.ev("mutateDB(db => { db.folders.push({ id: 'z', name: 'z' }); })"); await sleep(300);
             check('选「还没有」：仍然不会覆盖损坏的原文', (await m4.ev("localStorage.getItem('md-pro-db')")) === '{坏了');
-        } finally { m4.close(); }
+        } finally { await m4.close(); }
     });
 
     await caseRun('复审4-2 「回到上次位置」先随手滑一下再点：仍跳到上次的位置', async () => {
@@ -818,9 +821,9 @@ async function caseRun(name, fn) {
         // 进了编辑页之后，另一个标签页（或姊妹站）给同一篇写了它自己的草稿
         await m.ev("localStorage.setItem('mdr-draft:a', JSON.stringify({ content: '# 甲\\n别处的草稿', base: '# 甲', title: '甲', at: Date.now() })); true");
         await m.ev("document.dispatchEvent(new Event('visibilitychange')); saveDraftNow(); true");
-        check('切后台（内容没改）：别处的草稿还在', !!(await m.ev("localStorage.getItem('mdr-draft:a')")));
+        check('切后台（内容没改）：别处的草稿还在', !!(await m.ev("draftsFor('a').then(d=>d.length)")));
         await m.ev("switchState('read')"); await sleep(500);
-        check('什么都没改就离开编辑页：别处的草稿还在', !!(await m.ev("localStorage.getItem('mdr-draft:a')")));
+        check('什么都没改就离开编辑页：别处的草稿还在', !!(await m.ev("draftsFor('a').then(d=>d.length)")));
     });
 
     await caseRun('复审4-5/6 弹框开着时 Ctrl+S 不弹浏览器另存；弹框关掉后不挡点击', async () => {
@@ -856,7 +859,7 @@ async function caseRun(name, fn) {
             const order = (await getDB(m2)).folders.map(f => f.id);
             check('拖动时蓝线画在目标下方', /drag-after/.test(mark), mark);
             check('松手后 F1 排到 F3 后面', J(order) === J(['root', 'f2', 'f3', 'f1']), order);
-        } finally { m2.close(); }
+        } finally { await m2.close(); }
     });
 
     await caseRun('O-8 / O-13 / 8.1 原生弹框、触摸区域、按钮对比度', async () => {
@@ -903,7 +906,7 @@ async function caseRun(name, fn) {
                 const drawer = await c.ev(probe);
                 const bad = [home, read, edit, drawer].filter(p => p.sw > w || p.iw > w || p.vr > 0);
                 check(`${w} 宽：首页 / 阅读 / 编辑 / 侧边栏都没有横向溢出`, bad.length === 0, bad);
-            } finally { c.close(); }
+            } finally { await c.close(); }
         }
     });
 
@@ -937,7 +940,7 @@ async function caseRun(name, fn) {
                         else check(`${tag}：放不下，只让开必要的距离`, Math.min(p.gapL, p.gapR) <= 13, p);
                     }
                 }
-            } finally { c.close(); }
+            } finally { await c.close(); }
         }
     });
 
@@ -1030,7 +1033,7 @@ async function caseRun(name, fn) {
         check('分屏下预览也对准「节30」（扣掉了 front matter 的行数）', pv >= 0 && pv < 40, pv);
     });
 
-    m.close();
+    await m.close();
 
     // ---------------- 电脑 1280 ----------------
     const d = await open(1280, 900, 1);
@@ -1173,7 +1176,7 @@ async function caseRun(name, fn) {
         check('全程没有脚本报错', d.errors.length === 0, d.errors);
     });
 
-    d.close();
+    await d.close();
     srv.close();
     const failed = results.filter(r => !r.ok);
     console.log(`\n共 ${results.length} 条，通过 ${results.length - failed.length}，失败 ${failed.length}`);

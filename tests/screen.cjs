@@ -1,0 +1,30 @@
+const assert=require('node:assert/strict')
+require('./browser.cjs')(async(p,c,url)=>{
+ const name=url.split('/').at(-2)
+ await p.evaluate(()=>mutateDB(db=>{
+  db.folders.push({id:'one',name:'概率论与数理统计',isOpen:true},{id:'two',name:'复习笔记',parent:'one'},{id:'third',name:'计算机基础'})
+  for(const [i,title] of ['贝叶斯公式与条件概率','第一章 · 随机事件及其概率','线性代数期末复习资料','高等数学学习计划','程序设计实践 · 第三周','极限与连续性'].entries())db.files.push({id:'test'+i,title,content:'概率论中最基本的概念，整理学习过程中的常用公式与典型例题。\n\n## 练习\n\n梯度**下降**法 '+i+'\n\n$x^2$ 中文\n\n'+('这里是第一个段落。\n\n'.repeat(50))+'最后命中词',timestamp:Date.now()-i*86400000,isPinned:i===0,folderId:i===4?'third':'one'})
+ }))
+ await p.evaluate(()=>document.fonts.ready)
+ for(const width of [320,390,430,768,1280]){
+  await p.setViewportSize({width,height:width<350?600:844})
+  await p.waitForTimeout(350);
+  if(process.env.MDR_SHOTS&&[320,390,1280].includes(width))await p.screenshot({path:name+width+'.png'})
+  const excess=await p.evaluate(()=>[vHome.scrollWidth-innerWidth,document.querySelector('header').scrollWidth-innerWidth,el('btn-theme').getBoundingClientRect().right-innerWidth]);console.log(width,excess);assert.ok(excess.every(x=>x<=0))
+ }
+ await p.locator('#global-query').fill('最后命中词')
+ await p.waitForFunction(()=>resultRows.length===6&&!!resultRows[0].hit)
+ await p.locator('.lib-doc').first().click()
+ await p.waitForFunction(()=>document.querySelector('#match-count').textContent==='1/1')
+ console.log('scroll',await p.evaluate(()=>vRead.scrollTop))
+ assert.ok(await p.evaluate(()=>vRead.scrollTop>0));if(process.env.MDR_SHOTS)await p.screenshot({path:name+'read.png'})
+ await p.locator('.find-box button').last().click()
+ await p.locator('#btn-back').click()
+ await p.locator('#global-query').fill('')
+ await p.locator('#btn-home-sample').click()
+ await p.waitForFunction(()=>readerContent.querySelector('.mermaid svg'),null,{timeout:15000})
+ console.log('sample',await p.evaluate(()=>[readerContent.querySelectorAll('.katex,mjx-container').length,tocLinks.length]))
+ await p.setViewportSize({width:390,height:844})
+ await p.waitForTimeout(500)
+ assert.ok(await p.evaluate(()=>readerContent.querySelectorAll('.katex,mjx-container').length>0));if(process.env.MDR_SHOTS)await p.screenshot({path:name+'sample.png'})
+})
