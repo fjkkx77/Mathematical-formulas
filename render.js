@@ -135,6 +135,26 @@ function installUpdate(target,dest){
         while(dest.firstChild)fragment.append(dest.firstChild);
         target.replaceChildren(fragment);return;
     }
+    // Batch boundaries may leave different numbers of newline text nodes.
+    // Align by element, copying intervening text exactly (even inside a line).
+    // Keep unchanged subtrees mounted so a small edit avoids a full layout.
+    if(target.childElementCount===dest.childElementCount){
+        let old=target.firstChild,fresh=dest.firstChild;
+        while(old||fresh){
+            if(!old){const next=fresh.nextSibling;target.appendChild(fresh);fresh=next;continue}
+            if(!fresh){const next=old.nextSibling;old.remove();old=next;continue}
+            const left=old.nextSibling,right=fresh.nextSibling;
+            if(old.nodeType===1&&fresh.nodeType!==1){
+                target.insertBefore(fresh,old);fresh=right;
+            }else if(old.nodeType!==1&&fresh.nodeType===1){
+                old.remove();old=left;
+            }else{
+                if(!old.isEqualNode(fresh))old.replaceWith(fresh);
+                old=left;fresh=right;
+            }
+        }
+        return;
+    }
     let a=target.firstChild,b=dest.firstChild;
     while(a&&b&&a.isEqualNode(b)){a=a.nextSibling;b=b.nextSibling}
     let end=null,stop=null;

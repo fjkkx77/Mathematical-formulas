@@ -1,7 +1,7 @@
 // Isolate the cache by Pages subdirectory. No document, attachment or third-party requests.
 const base=new URL('./',self.location.href);
 const prefix='reader-shell-'+base.pathname+'-';
-const cacheName=prefix+'0dd41a51c5a8';
+const cacheName=prefix+'582196ecfcd0';
 const core=[
   "backup.js",
   "database.js",

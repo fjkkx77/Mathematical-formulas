@@ -22,7 +22,13 @@ require('./browser.cjs')(async p=>{
     await renderMarkdown('正文\n\nﬃ命中位置',readerContent);await findInside('命中位置')
     const exact=found.length===1&&found[0].range.toString()==='命中位置'
     await switchState('home')
-    return {reuse,tail,table,mixed,fold,exact}
+    const a=document.createElement('div'),b=document.createElement('div')
+    a.innerHTML='<h1>旧</h1>\n<p>不变</p>\n\n<div>段</div><span>行内</span>后文'
+    b.innerHTML='<h1>新</h1><p>不变</p>\n\n\n<div>段</div> <span>行内</span>尾文'
+    const raw=b.innerHTML,kept=a.querySelector('p'),inline=a.querySelector('span')
+    installUpdate(a,b)
+    const separators=a.innerHTML===raw&&a.querySelector('p')===kept&&a.querySelector('span')===inline
+    return {separators,reuse,tail,table,mixed,fold,exact}
  })
  console.log(r)
  assert.ok(Object.values(r).every(Boolean))
