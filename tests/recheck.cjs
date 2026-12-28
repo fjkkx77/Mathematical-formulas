@@ -20,7 +20,7 @@ require('./browser.cjs')(async p=>{
     const mixed=await check(head+rows+'| 空 | **加粗** | 一\\|二 |\n| 缺列 | \n\n## 文末\n')
     const fold=await check(('文字<details><summary>标题</summary>\n\n里面\n\n- 列表\n\n</details>\n\n外面\n\n').repeat(900))
     await renderMarkdown('正文\n\nﬃ命中位置',readerContent);await findInside('命中位置')
-    const exact=found.length===1&&found[0].range.toString()==='命中位置'
+    const exact=found.length===1&&[...CSS.highlights.get('find-hit')][0].toString()==='命中位置'
     await switchState('home')
     const a=document.createElement('div'),b=document.createElement('div')
     a.innerHTML='<h1>旧</h1>\n<p>不变</p>\n\n<div>段</div><span>行内</span>后文'

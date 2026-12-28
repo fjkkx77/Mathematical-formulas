@@ -34,16 +34,64 @@ async function loadModule(url,test) {
 }
 const mathSite=!!window.MathJax;
 let mathQueue=Promise.resolve();
+const mathLoaded=()=>!!window.MathJax?.startup?.promise;
+const loadMath=()=>loadModule('vendor/mathjax/es5/tex-chtml.js',mathLoaded);
+// 这些命令的效果会带到后面的公式里（宏、编号、引用）。有它们的文档，改一处要整篇公式重排才对得上，不能分段。
+const MATH_SHARED=/\\(?:(?:re)?new(?:command|environment|tagform)|providecommand|[egx]?def|let|Declare[A-Za-z]+|require|definecolor|mathtoolsset|usetagform|Newextarrow|label|(?:eq)?ref)(?![A-Za-z])/;
+// 大文档分批排版时，公式在页面外面就排好了。那里没有字体环境，MathJax 量不到旁边文字的大小，
+// 算出来的比例是 NaN，公式只好按原大小显示：同一个公式，长文档里比短文档里小近两成。
+// 量不到时改用正文容器里量到的那一份。结果只跟字体、字号和栏宽有关，量过就记着。
+function measureOffscreen(){
+    const out=MathJax.startup.output;
+    if(out.offscreenReady)return;
+    out.offscreenReady=true;
+    const measure=out.measureMetrics,known=new Map();
+    out.measureMetrics=function(node,family){
+        if(node.isConnected)return measure.call(this,node,family);
+        const home=currentState==='edit'?editorPreview:readerContent,display=node.style.display==='table';
+        const key=[home.id,getComputedStyle(home).fontSize,innerWidth,display].join();
+        let m=known.get(key);
+        if(!m){
+            m=this.getMetricsFor(home,display);
+            if(m.containerWidth<1e6)known.set(key,m);   // 容器藏着时量到的不算数
+        }
+        return {...m};
+    };
+}
+// 公式从页面上拿掉以后，MathJax 的清单里还留着它，清单不清，元素就一直占着内存
+// （排进队列里做，不跟正在进行的排版抢同一份清单）
+function forgetMath(){
+    if(mathSite&&mathLoaded())mathQueue=mathQueue.then(sweepMath).catch(()=>{});
+}
+function sweepMath(){
+    const list=MathJax.startup.document.math,gone=[...list].filter(m=>!m.start.node?.isConnected);
+    for(let i=0;i<gone.length;i+=5000)list.remove(...gone.slice(i,i+5000));
+}
+// 公式排版比解析文字慢几十倍。原文一样的公式排出来也一样，所以编辑预览直接把排好的搬过来用：
+// 从被换掉的那几段里拿，或者从刚离开的阅读页里拿（mathSpare）。只有新写的、改过的公式才真的去排。
+let mathSpare=null;
+const MATH_HOST='.math-inline,.math-display',mathKey=el=>el.className+'\n'+el.dataset.equation;
+function poolMath(pool,root){
+    for(const el of [root,...root.querySelectorAll(MATH_HOST)])if(el.matches(MATH_HOST)&&el.querySelector('mjx-container')){
+        const key=mathKey(el),same=pool.get(key);
+        if(same)same.push(el);else pool.set(key,[el]);
+    }
+}
+// \label 登记过的名字 MathJax 一直记着。同一篇再排一次就撞上自己，第二次打开、每次刷新预览都变成红字「multiply defined」
+function resetLabels(){
+    if(mathSite&&mathLoaded())mathQueue=mathQueue.then(()=>MathJax.texReset?.()).catch(()=>{});
+}
 function typeset(target,stale){
     if(!mathSite||!target.querySelector('.math-inline,.math-display'))return;
     const typesetting=async()=>{
         if(stale())return;
-        if(!await loadModule('vendor/mathjax/es5/tex-chtml.js',()=>window.MathJax?.startup?.promise)){
+        if(!await loadMath()){
             notify('公式模块暂不可用，保留源码。重新打开会重试。');return;
         }
         try{
             await MathJax.startup.promise;
             if(stale())return;
+            measureOffscreen();
             MathJax.typesetClear([target]);
             await MathJax.typesetPromise([target]);
         }catch{notify('部分公式排版失败，已保留源码')}
@@ -89,12 +137,18 @@ function clearSurface(target){
         task.then(()=>{if(afterRelease===task)afterRelease=null});
     }
 }
-function releaseView(target) {
+function releaseView(target,toEdit=false) {
     renderSeqs.set(target,(renderSeqs.get(target)||0)+1);
-    if(mathSite)window.MathJax?.typesetClear?.([target]);
+    mathSpare=null;
+    if(mathSite&&toEdit)poolMath(mathSpare=new Map(),target);
+    else if(mathSite){
+        window.MathJax?.typesetClear?.([target]);
+        forgetMath();   // 阅读页留给预览、预览没用上的那些（进了编辑页马上又退出来）
+    }
     clearSurface(target);markSrc="";
     if(target===readerContent)renderChunked.flushNow=null;
-    if(target===editorPreview){previousPreview='';markBlocksOut=[];markSrc=''}
+    blockLexed=null;   // 最近一次分词的结果，离开这一篇就不留
+    if(target===editorPreview){previewState=null;previousPreview='';markBlocksOut=[];markSrc=''}
 }
 let previousPreview='';
 function tryParagraphPatch(body,target){
@@ -181,17 +235,32 @@ async function renderMarkdown(text,target,opts={}){
     const body=stripFrontMatter(text);
     try{
         await ensureCodeLanguagesLoaded(body);
-        if(!mathSite&&/[$]|\\[([]/.test(body)&&!window.katex)await loadModule('vendor/katex/dist/katex.min.js',()=>window.katex);
+        if(!mathSite&&/[$]|\\[([]/.test(body)&&!katexReady())await loadModule('vendor/katex/dist/katex.min.js',katexReady);
         if(stale())return false;
         const t0=performance.now();
-        const patch=preview&&tryParagraphPatch(body,target);
+        if(preview&&!(mathSite&&MATH_SHARED.test(body))){
+            const parts=splitForChunkedRender(body,true),splitCost=performance.now()-t0;
+            if(parts)try{
+                previousPreview='';
+                if(!await renderPreview(parts,target,stale,splitCost))return false;
+                const graphs=[...target.querySelectorAll('.mermaid[data-source]:not([data-processed])')].filter(g=>!g.querySelector('.mermaid-error'));
+                if(graphs.length&&!stale())await runMermaid(graphs,stale);
+                return !stale();
+            }catch(err){
+                // 分段这条路出了意外，退回整篇渲染，不能因此看不到预览
+                if(stale())return false;
+                console.error('分段预览失败，改为整篇渲染',err.message);
+            }
+        }
+        if(preview)previewState=null;
+        const patch=mathSite&&preview&&tryParagraphPatch(body,target);
         if(patch){
             previousPreview=body;markSrc='';
             if(patch!==true){await typeset(patch,stale);if(!stale())await linkResources(patch)}
             return !stale();
         }
         if(preview)previousPreview='';
-        window.MathJax?.typesetClear?.([target]);
+        window.MathJax?.typesetClear?.([target]);resetLabels();
         const keepTop=opts.inPlace?.pane.scrollTop;
         if(!preview&&complexDocument(body)){
             const dest=opts.inPlace?document.createElement('div'):target;
@@ -214,12 +283,12 @@ async function renderMarkdown(text,target,opts={}){
                 return !stale();
             }
         }
-        markBlocks=preview;markBlocksOut=[];
+        markBlocks=preview;markBlocksOut=[];probeLog=[];
         let html;
         try{html=marked.parse(body)}finally{markBlocks=false}
         target.innerHTML=html;
         if(keepTop!=null)setReadScrollTop(opts.inPlace.pane,keepTop);
-        if(preview){tagBlockDetails(target,markBlocksOut,markSrc);previousPreview=body}
+        if(preview){tagBlockDetails(target,markBlocksOut,markSrc);previousPreview=body;mathSpare=null;forgetMath()}
         markBlocksOut=[];markSrc='';
         decorateRendered(target,new Set());
         if(preview)lastRenderCost=performance.now()-t0;

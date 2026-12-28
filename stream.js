@@ -3,14 +3,14 @@
 // complete character. Build a sparse heading index off the UI thread.
 let sourceSession;
 function stopSource(){
-    if(sourceSession)sourceSession.worker?.terminate();
-    sourceSession=null;el('source-tools')?.remove();
+    if(sourceSession){sourceSession.worker?.terminate();sourceSession.tools.remove()}
+    sourceSession=null;
 }
 async function sourceViewer(f){
     stopSource();
     const blob=f.content;
-    const s=sourceSession={blob,pos:0,seq:0};
     const tools=document.createElement('div');tools.id='source-tools';
+    const s=sourceSession={blob,pos:0,seq:0,tools};
     const info=document.createElement('span'),index=document.createElement('select');
     index.setAttribute('aria-label','文件章节');index.add(new Option('章节',''));
     index.onchange=()=>{if(index.value!=='')page(+index.value)};

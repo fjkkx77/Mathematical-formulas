@@ -53,6 +53,8 @@ if(typeof document==='undefined'){
     const request=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
     const get=(n,k)=>request(db.transaction(n).objectStore(n).get(k));
     const limit=24000000;
+    // 全是中文、没有大写字母的正文，折叠前后一模一样：共用同一份字符串，别在内存里存两遍
+    const foldOnce=s=>{const t=foldText(s);return t===s?s:t};
     // Only use key ranges on full updates. Docs and bodies share a key set.
     // Verify the keys again in the read transaction in case another tab wrote.
     async function indexRange(files){
@@ -76,7 +78,7 @@ if(typeof document==='undefined'){
                 dirty.push({v:2,rev:m.rev,id:m.id,s,size:s.length});
             }
             const item=catalog.get(m.id);
-            if(item&&s!=null&&bytes+s.length<=limit){item.text=foldText(s);item.display=s;bytes+=s.length}
+            if(item&&s!=null&&bytes+s.length<=limit){item.text=foldOnce(s);item.display=s;bytes+=s.length}
         });
         if(dirty.length){
             const w=db.transaction('index','readwrite');
@@ -101,7 +103,7 @@ if(typeof document==='undefined'){
                 }
             }
             const item=catalog.get(m.id);
-            if(item&&s!=null&&bytes+s.length<=limit){item.text=foldText(s);item.display=s;bytes+=s.length}
+            if(item&&s!=null&&bytes+s.length<=limit){item.text=foldOnce(s);item.display=s;bytes+=s.length}
         }));
         if(dirty.length){
             const w=db.transaction('index','readwrite');
@@ -125,7 +127,7 @@ if(typeof document==='undefined'){
             catalog.set(id,{meta:m,rev:m.rev,title:foldText(m.title)});
             // For a short note the existing preview is the entire normalized body.
             if(m.summaryComplete&&typeof m.summary==='string'&&bytes+m.summary.length<=limit){
-                const item=catalog.get(id);item.display=m.summary;item.text=foldText(m.summary);bytes+=m.summary.length;
+                const item=catalog.get(id);item.display=m.summary;item.text=foldOnce(m.summary);bytes+=m.summary.length;
             }else needs.push(m);
         }
         for(let i=0;i<needs.length;){
@@ -139,6 +141,22 @@ if(typeof document==='undefined'){
         if(serial!==newest)return;
         const terms=queryTerms(q), needles=terms.map(alternatives), rows=[];
         let i=0;
+        // 内存里放不下的正文（全库超过 2400 万字的部分）从数据库读。一次事务读一批：原来一篇开一次事务，60 MB 的库搜一次 10 秒。
+        // 每批读完都看一眼有没有新的搜索词，有就立刻停——原来要等 4096 篇才看一次，接着打字得排队等旧的搜完。
+        const cold=[],ready=new Map();
+        for(const [id,item] of catalog)if(item.text==null)cold.push(id);
+        let next=0;
+        const stored=async id=>{
+            if(!ready.has(id)){
+                while(next<cold.length&&cold[next]!==id)next++;
+                const ids=[id];let total=0;next++;
+                while(next<cold.length&&ids.length<256&&(total+=catalog.get(cold[next]).meta.bytes||0)<6e6)ids.push(cold[next++]);
+                const store=db.transaction('index').objectStore('index');
+                const rows=await Promise.all(ids.map(k=>request(store.get(k))));
+                ready.clear();ids.forEach((k,n)=>ready.set(k,rows[n]));
+            }
+            const row=ready.get(id);ready.delete(id);return row;
+        };
         for(const [id,item] of catalog){
             if((++i%4096)===0){await new Promise(r=>setTimeout(r));if(serial!==newest)return}
             const m=item.meta,head=item.title;
@@ -170,13 +188,13 @@ if(typeof document==='undefined'){
                 let found=s!=null&&group.some(w=>matchBody(w,s));
                 if(!title&&!folder&&!found && (s==null||/[\\*_~$`[\]()]/.test(terms[j]))){
                     if(s==null){
-                        const data=await get('index',id);
+                        const data=await stored(id);if(serial!==newest)return;
                         if(data?.v===2&&data?.rev===m.rev&&typeof data.s==='string'&&data.size===data.s.length)s=foldText(data.s);
-                        else {source??=await get('body',id);if(typeof source==='string')s=packed(source)}
+                        else {source??=await get('body',id);if(serial!==newest)return;if(typeof source==='string')s=packed(source)}
                         found=s!=null&&group.some(w=>matchBody(w,s));
                     }
                     if(!found){
-                        source??=await get('body',id);
+                        source??=await get('body',id);if(serial!==newest)return;
                         if(source instanceof Blob){
                             const at=await searchFile(source,group,matchBody,()=>serial!==newest);
                             if(at){page??=at;found=true}

@@ -23,7 +23,8 @@
         [].forEach.call(document.querySelectorAll('meta[name="theme-color"]'),function(m){m.removeAttribute("media");m.setAttribute("content",v);});});}
       addEventListener("load",set);
       if(window.matchMedia)try{matchMedia("(prefers-color-scheme: dark)").addEventListener("change",set);}catch(e){}
-      new MutationObserver(set).observe(document.documentElement,{attributes:true,attributeFilter:["data-theme","class"]});
+      /* 主题写在 <body> 上（setTheme）。原来盯的是 <html>，手动切深浅色时状态栏颜色从来没跟着变过 */
+      addEventListener("DOMContentLoaded",function(){new MutationObserver(set).observe(document.body,{attributes:true,attributeFilter:["data-theme"]});});
     })();
     </script>
     <title>Math Markdown Reader</title>
@@ -56,7 +57,9 @@
             tex: {
                 inlineMath: [['\\(', '\\)']],
                 displayMath: [['\\[', '\\]']],
-                processEscapes: true
+                processEscapes: true,
+                // 文档里两处用了同一个 \label：照 LaTeX 的做法，两个公式都排出来，不把第二个变成红字报错
+                ignoreDuplicateLabels: true
             },
             options: {
                 ignoreHtmlClass: '.*',
@@ -69,6 +72,9 @@
     <link rel="stylesheet" href="vendor/@fortawesome/fontawesome-free/css/all.min.css">
     <link id="hljs-style" rel="stylesheet" href="vendor/@highlightjs/cdn-assets/styles/github.min.css">
     <link id="md-style" rel="stylesheet" href="vendor/github-markdown-css/github-markdown-light.css">
+    <!-- 打印一律用浅色：深色主题的浅灰字印在白纸上看不见 -->
+    <link rel="stylesheet" media="print" href="vendor/@highlightjs/cdn-assets/styles/github.min.css">
+    <link rel="stylesheet" media="print" href="vendor/github-markdown-css/github-markdown-light.css">
 
     <style>
         /* ================= 1. Apple 风格色彩与底层锁死 ================= */
@@ -187,12 +193,14 @@
 
         .markdown-body pre { position: relative; }
         .markdown-body .code-block-wrapper { position: relative; }
+        @media (max-width: 767px) { .markdown-body th.roomy { min-width: 7em; } }
         .copy-code-btn { position: absolute; top: 8px; right: 8px; background: rgba(128, 128, 128, 0.2); backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px); border: none; border-radius: 4px; padding: 4px 8px; font-size: 12px; color: var(--apple-blue); cursor: pointer; opacity: 0.6; transition: opacity 0.2s; z-index: 2; }
         /* 复制按钮本身只有 24px 高，用一层透明的伪元素把能点的范围扩到约 44px，按钮看起来不变 */
         .copy-code-btn::after { content: ''; position: absolute; inset: -10px -8px; }
         .copy-code-btn:hover { opacity: 1; }
 
         .markdown-body .mermaid-wrapper { position: relative; }
+        @media (max-width: 767px) { .markdown-body .mermaid-wrapper { padding-top: 34px; } }   /* 窄屏上图占满整行，给右上角的复制按钮让出一条 */
         .markdown-body .mermaid { overflow-x: auto; padding: 8px 0; }
         .markdown-body .mermaid svg { max-width: 100%; }
         /* 编辑预览里每个顶层块前面的空行号标记（光标同步用，见 annotateBlocks）。零高度、不占位，
@@ -284,6 +292,7 @@
         /* 很长的英文文件夹名原来会把右边三个按钮挤出侧边栏：名字这一侧可以收缩并显示省略号，按钮那一侧不收缩 */
         .folder-info { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; color: var(--text-main); flex: 1; min-width: 0; min-height: 44px; }
         .folder-info .folder-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .folder-info .folder-parent { display: block; overflow: hidden; text-overflow: ellipsis; font-size: 11px; font-weight: 400; color: var(--text-secondary); }
         .folder-icon { color: var(--apple-gray); width: 16px; text-align: center; flex-shrink: 0; }
         .folder-actions { display: flex; gap: 0; color: var(--text-secondary); flex-shrink: 0; }
         .folder-btn { background: none; border: none; color: inherit; cursor: pointer; font-size: 14px; padding: 4px; min-width: 36px; min-height: 44px; transition: color 0.2s; }
@@ -315,7 +324,7 @@
         .action-item:active { background: rgba(128,128,128,0.15); }
         .action-item.danger { color: var(--apple-red); }
         .action-item.success { color: var(--apple-green); }
-        .action-item.title { font-size: 12px; color: var(--text-secondary); justify-content: center; text-transform: uppercase; letter-spacing: 0.5px; padding: 10px; cursor: default; border-bottom: none; }
+        .action-item.title { font-size: 12px; color: var(--text-secondary); justify-content: center; letter-spacing: 0.5px; padding: 10px; cursor: default; border-bottom: none; }
         .action-item.title:active { background: none; }
         .action-item i { width: 20px; text-align: center; }
         @keyframes slideInUp { from { transform: translateY(100%); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
@@ -579,6 +588,8 @@
             for (let i = 0; i < 5 && /\{[^{}]*\}/.test(bare); i++) bare = bare.replace(/\{[^{}]*\}/g, '');
             return /[一-鿿　-〿＀-￯]/.test(bare);
         };
+        // 公式起点和会截断普通文字的字符，见下面 mathExtension.start
+        const MATH_STOP = /\$|\\[([]|[\\<!\[`*~_\n]/g;
 
         // 【终极修复点】解除了前后空格的严格限制，完美兼容你的手写习惯
         const mathExtension = {
@@ -586,9 +597,17 @@
             level: 'inline',
             // 除了 $，还要盯住 \( 和 \[ ——它们是 LaTeX 原生定界符，也是下面 MathJax
             // 配置里唯一认得的两种；不在这里截住，markdown 会把反斜杠当转义吃掉。
+            // marked 每认一小段文字就问一次「下一个公式从哪开始」。原来每次都从当前位置一直找到段落末尾，
+            // 段落长 n、小段数 m，就是 n × m：没有空行的 1 MB 文本光这一项卡 1.8 秒，大一倍慢四倍。
+            // 返回值只用来截断接下来这一小段文字，而那一小段本来就会停在下一个特殊字符或换行前面，
+            // 所以找到第一个这样的字符就够了，后面的公式轮到它时自然会再问。
+            // 开头连续的反引号、波浪号会被整串吃掉（marked 的 text 规则），先跳过去再找。
             start(src) {
-                const idx = [src.indexOf('$'), src.indexOf('\\('), src.indexOf('\\[')].filter(i => i >= 0);
-                return idx.length ? Math.min.apply(null, idx) : -1;
+                MATH_STOP.lastIndex = /^[`~]*/.exec(src)[0].length;
+                const m = MATH_STOP.exec(src);
+                if (!m) return -1;
+                const c = m[0];
+                return c === '$' || c === '\\(' || c === '\\[' ? m.index : -1;
             },
             tokenizer(src, tokens) {
                 const blockRule = /^\$\$([\s\S]+?)\$\$/;
@@ -728,10 +747,25 @@
         const URL_START_RE = /^((?:ftp|https?):\/\/|www\.)(?:[a-zA-Z0-9\-]+\.?)+[^\s<]*/i;
         const CJK_PUNCT_RE = /[　-〿＀-￯‘’“”…—]/;
         const BACKPEDAL_RE = /(?:[^?!.,:;*_'"~()&]+|\([^)]*\)|&(?![a-zA-Z0-9]+;$)|[?!.,:;*_'"~)]+(?!$))+/;
+        const closers = new Map();   // 段落 → 最后一个可能收尾的 * 和 _ 在哪。强调里面还有强调时内外层交替来问，所以留最近几段
+        function lastClosers(masked) {
+            let at = closers.get(masked);
+            if (at) closers.delete(masked);
+            else {
+                const last = re => { let i = -1; for (let m; (m = re.exec(masked));) i = m.index + 1; return i; };
+                at = { '*': last(/[^\s*]\*/g), _: last(/[^\s_]_/g) };
+                if (closers.size >= 16) closers.delete(closers.keys().next().value);
+            }
+            closers.set(masked, at);
+            return at;
+        }
         const cjkAutolinkTokenizer = {
             // Let Marked handle destinations/titles. Balance deeply nested labels before tokenizing.
             link(src){
                 if(src[0]!=='['&& !src.startsWith('!['))return false;
+                // 后面一个右括号都没有，就不可能是行内链接。marked 的链接正则会先把后面整段吞下去、再一个字一个字退回来找它，
+                // 「![a](」重复 5000 遍能卡死页面。返回 undefined（不是 false）表示「这里没有」，不再交给原来的规则。
+                if(src.indexOf(')')===-1)return undefined;
                 const offset=src[0]==='!'?1:0;
                 let depth=0,max=0;
                 for(let i=offset;i<Math.min(src.length,8192);i++){
@@ -750,6 +784,16 @@
                     }
                 }
                 return false;
+            },
+            // 「*a *a *a …」这种只有开头、没有收尾的强调符：marked 对每一个都从头到尾扫一遍找收尾，6000 个卡 3~6 秒，
+            // 2 万个超过 20 秒。能收尾的符号前面必须紧贴一个非空白的字（CommonMark 的 right-flanking 规则），
+            // 先记下最后一个「可能的收尾」在哪，已经过了它就不用扫了。结果跟原来一样，只省掉注定找不到的那些扫描。
+            emStrong(src, masked, prevChar) {
+                const c = src[0];
+                if (c !== '*' && c !== '_') return undefined;
+                if (src.length < 2048) return false;   // 短的直接按原来的来，不值得多记一份
+                const run = /^(?:\*+|_+)/.exec(src)[0].length;
+                return lastClosers(masked)[c] < masked.length - src.length + run ? undefined : false;
             },
             url(src) {
                 const m = URL_START_RE.exec(src);
@@ -780,21 +824,26 @@
         let markBlocks = false;
         let markSrc = '';
         let markBlocksOut = [];
+        // 分段排版时（preview.js）只给这一段自己的内容打标记：[markFrom, markTo) 之外是垫在前后的占位、链接定义和探针；
+        // markShift 把「这一段里第几行」换算成「全文第几行」
+        let markFrom = 0, markTo = Infinity, markShift = 0;
         // space 是空行；footnotes 是脚注扩展塞进来的占位 token，它的 raw 是脚注区标题文字，不是源码
         const UNMARKED_TYPES = new Set(['space', 'footnotes']);
         function annotateBlocks(tokens) {
             if (!markBlocks) return tokens;
             const src = markSrc;
             const original = tokens.slice();
+            const starts = tokenStarts(original.length);
             // 必须原地改这个数组：脚注扩展在 walkTokens 里凭「占位 token 在这个数组对象的第 0 位」
             // 认它、再挪到文末。换成新数组，脚注区会渲染在最上面。也绝不往第 0 位前插东西。
             tokens.length = 0;
-            const walk = makeLineWalker(src);
-            for (const token of original) {
-                const raw = token.raw || '';
-                if (UNMARKED_TYPES.has(token.type) || !raw) { tokens.push(token); continue; }
-                const { idx, line: startLine } = walk(raw);
-                const endLine = startLine + Math.max(0, raw.replace(/\n+$/, '').split('\n').length - 1);
+            const lineAt = lineCounter(src);
+            for (let k = 0; k < original.length; k++) {
+                const token = original[k], raw = token.raw || '', idx = starts[k];
+                if (UNMARKED_TYPES.has(token.type) || !raw || idx < markFrom || idx >= markTo) { tokens.push(token); continue; }
+                const startLine = lineAt(idx) + markShift;
+                const own = idx + raw.length > markTo ? raw.slice(0, markTo - idx) : raw;   // 没闭合的 HTML 块会把后面的探针也收进来
+                const endLine = startLine + Math.max(0, own.replace(/\n+$/, '').split('\n').length - 1);
                 const index = markBlocksOut.length;
                 markBlocksOut.push({ index, type: token.type, startLine, endLine, offset: idx, token });
                 tokens.push({ type: 'html', block: true, pre: false, raw: '', text: `<div class="kb-block-mark" data-block="${index}" data-start-line="${startLine}" data-end-line="${endLine}"></div>\n` });
@@ -802,19 +851,25 @@
             }
             return tokens;
         }
-        // 按文档顺序在源码里找每个顶层 token 的 raw，得出它从第几个字（idx）、第几行（line）开始。
-        // annotateBlocks（编辑预览的行号标记）和编辑页目录共用这一份，两边的行号才不会各算各的。
-        // 必须从上一块的结尾往后找：内容相同的两块（判断题这种文档里很常见）会被一起匹配到最前面那一处。
-        // 找不到（极少见）就当它紧接在上一块后面。
-        function makeLineWalker(src) {
-            let from = 0, line = 0, lineOffset = 0;
-            return (raw) => {
-                let idx = src.indexOf(raw, from);
-                if (idx === -1) idx = from;
-                for (let i = lineOffset; i < idx; i++) if (src.charCodeAt(i) === 10) line++;
-                lineOffset = idx;
-                from = idx + raw.length;
-                return { idx, line };
+        // 每个顶层 token 从源码第几个字开始。位置由分词时的探针直接记下来（engine.js 的 chunkProbeExtension），不靠搜索。
+        // 原来是拿 token 的 raw 去源码里往后找：marked 合并过的段落 raw 里会多一个换行、在源码里找不到，
+        // 找不到就猜，后面一块再「找到」几十行以外的同名内容上——光标同步、编辑页目录从那里开始整体错位。
+        // log 每三个数一步：此刻还剩多少字、顶层已有几个 token、已认出几个链接定义。第 k 个 token 就是数量从 k 变成 k+1 的那一步认出来的。
+        function tokenStarts(count, log = probeLog) {
+            const starts = new Array(count).fill(0), total = log.length ? log[0] : 0;
+            for (let i = 0; i < log.length; i += 3) {
+                const next = i + 3 < log.length ? log[i + 4] : count;
+                for (let k = log[i + 1]; k < next; k++) starts[k] = total - log[i];
+            }
+            return starts;
+        }
+        // 第几个字 → 第几行。只能从前往后问，每次接着上次的位置数
+        function lineCounter(src) {
+            let line = 0, at = 0;
+            return (idx) => {
+                for (let i = src.indexOf('\n', at); i !== -1 && i < idx; i = src.indexOf('\n', i + 1)) line++;
+                if (idx > at) at = idx;
+                return line;
             };
         }
 
@@ -833,7 +888,9 @@
             markedHighlight({
                 langPrefix: 'hljs language-',
                 highlight(code, lang) {
-                    const language = hljs.getLanguage(lang) ? lang : 'plaintext';
+                    const language = codeLanguage(lang);
+                    // 原样返回时由 marked 转义。太大的代码块不上色：1 MB 代码会变成 12 万个元素，光排版就卡 2 秒
+                    if (!language || code.length > MAX_HIGHLIGHT_CHARS) return code;
                     return hljs.highlight(code, { language }).value;
                 }
             }),
@@ -859,24 +916,39 @@
         const HLJS_VERSION = '11.9.0';
         // 部分语言标识与 highlight.js 语言文件名不一致，需要做别名映射后再加载
         const HLJS_LANG_ALIAS = {
-            sh: 'bash', zsh: 'bash', ps1: 'powershell', pwsh: 'powershell',
-            'c++': 'cpp', cs: 'csharp', kt: 'kotlin', rs: 'rust', tex: 'latex',
-            vb: 'vbnet', asm: 'x86asm', proto: 'protobuf', objc: 'objectivec'
+            sh: 'bash', zsh: 'bash', fish: 'bash', ps1: 'powershell', pwsh: 'powershell', ps: 'powershell', bat: 'dos', cmd: 'dos',
+            'c++': 'cpp', cc: 'cpp', hpp: 'cpp', h: 'c', cs: 'csharp', 'c#': 'csharp', fs: 'fsharp', 'f#': 'fsharp', kt: 'kotlin', rs: 'rust', golang: 'go',
+            py: 'python', py3: 'python', python3: 'python', rb: 'ruby', pl: 'perl', hs: 'haskell', ex: 'elixir', exs: 'elixir', erl: 'erlang',
+            clj: 'clojure', jl: 'julia', ml: 'ocaml', f90: 'fortran', pas: 'delphi', pascal: 'delphi', v: 'verilog', sv: 'verilog', systemverilog: 'verilog',
+            vb: 'vbnet', vba: 'vbnet', asm: 'x86asm', nasm: 'x86asm', arm: 'armasm', proto: 'protobuf', objc: 'objectivec', tex: 'latex',
+            node: 'javascript', mjs: 'javascript', cjs: 'javascript', mts: 'typescript', cts: 'typescript', jsonc: 'json', json5: 'json', jsonl: 'json', ndjson: 'json',
+            vue: 'xml', svelte: 'xml', astro: 'xml', plist: 'xml', docker: 'dockerfile', containerfile: 'dockerfile', mk: 'makefile', nginxconf: 'nginx',
+            console: 'shell', 'shell-session': 'shell', shellsession: 'shell', terminal: 'shell', env: 'properties', dotenv: 'properties', conf: 'ini',
+            styl: 'stylus', wl: 'mathematica', wolfram: 'mathematica', sol: 'javascript', postgres: 'pgsql', postgresql: 'pgsql', plpgsql: 'pgsql', mysql: 'sql', sqlite: 'sql'
         };
-        // 这些语言标识不对应 highlight.js 的语言文件，跳过远程加载
-        const HLJS_SKIP_LANGS = new Set(['plaintext', 'text', 'mermaid']);
+        // 站上真正有的语言包。原来见到不认识的语言名就去请求同名文件，404 又不记，正文里有一个 ```foo，
+        // 编辑时每停顿一次就多发一遍注定失败的请求。
+        const HLJS_FILES = new Set(('1c abnf accesslog actionscript ada angelscript apache applescript arcade arduino armasm asciidoc aspectj autohotkey autoit avrasm awk axapta bash basic bnf brainfuck c cal capnproto ceylon clean clojure-repl clojure cmake coffeescript coq cos cpp crmsh crystal csharp csp css d dart delphi diff django dns dockerfile dos dsconfig dts dust ebnf elixir elm erb erlang-repl erlang excel fix flix fortran fsharp gams gauss gcode gherkin glsl gml go golo gradle graphql groovy haml handlebars haskell haxe hsp http hy inform7 ini irpf90 isbl java javascript jboss-cli json julia-repl julia kotlin lasso latex ldif leaf less lisp livecodeserver livescript llvm lsl lua makefile markdown mathematica matlab maxima mel mercury mipsasm mizar mojolicious monkey moonscript n1ql nestedtext nginx nim nix node-repl nsis objectivec ocaml openscad oxygene parser3 perl pf pgsql php-template php plaintext pony powershell processing profile prolog properties protobuf puppet purebasic python-repl python q qml r reasonml rib roboconf routeros rsl ruby ruleslanguage rust sas scala scheme scilab scss shell smali smalltalk sml sqf sql stan stata step21 stylus subunit swift taggerscript tap tcl thrift tp twig typescript vala vbnet vbscript-html vbscript verilog vhdl vim wasm wren x86asm xl xml xquery yaml zephir').split(' '));
+        const MAX_HIGHLIGHT_CHARS = 262144;
+        // 代码块的语言名 → highlight.js 认识、而且已经加载好的名字；没有就返回空串（按普通文字显示）
+        function codeLanguage(lang) {
+            const name = String(lang || '').toLowerCase(), alias = HLJS_LANG_ALIAS[name];
+            return name && hljs.getLanguage(name) ? name : alias && hljs.getLanguage(alias) ? alias : '';
+        }
         function loadHljsLanguage(file){return loadModule('vendor/@highlightjs/cdn-assets/languages/'+file+'.min.js',()=>hljs.getLanguage(file))}
 
+        // 围栏可以是 ``` 或 ~~~、三个以上，也可以写在引用块、列表里。认多了最多是多加载一个语言包，不影响显示
         function ensureCodeLanguagesLoaded(markdown) {
             const files = new Set();
-            const fenceRe = /^[ \t]*```[ \t]*([A-Za-z0-9_+-]+)/gm;
+            const fenceRe = /^[ \t]*(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]*)*(?:`{3,}|~{3,})[ \t]*([^\s`{,:]+)/gm;
             let m;
             while ((m = fenceRe.exec(markdown))) {
                 const lang = m[1].toLowerCase();
-                if (HLJS_SKIP_LANGS.has(lang) || hljs.getLanguage(lang)) continue;
-                files.add(HLJS_LANG_ALIAS[lang] || lang);
+                if (codeLanguage(lang)) continue;
+                const file = HLJS_LANG_ALIAS[lang] || lang;
+                if (HLJS_FILES.has(file)) files.add(file);
             }
-            return Promise.all([...files].map(loadHljsLanguage));
+            return files.size ? Promise.all([...files].map(loadHljsLanguage)) : null;
         }
 
 
@@ -889,8 +961,12 @@
         const SLUG_REMOVE_RE = /[\0-\x1F!-,\.\/:-@\[-\^`\{-\xA9\xAB-\xB4\xB6-\xB9\xBB-\xBF\xD7\xF7\u02C2-\u02C5\u02D2-\u02DF\u02E5-\u02EB\u02ED\u02EF-\u02FF\u0375\u0378\u0379\u037E\u0380-\u0385\u0387\u038B\u038D\u03A2\u03F6\u0482\u0530\u0557\u0558\u055A-\u055F\u0589-\u0590\u05BE\u05C0\u05C3\u05C6\u05C8-\u05CF\u05EB-\u05EE\u05F3-\u060F\u061B-\u061F\u066A-\u066D\u06D4\u06DD\u06DE\u06E9\u06FD\u06FE\u0700-\u070F\u074B\u074C\u07B2-\u07BF\u07F6-\u07F9\u07FB\u07FC\u07FE\u07FF\u082E-\u083F\u085C-\u085F\u086B-\u089F\u08B5\u08C8-\u08D2\u08E2\u0964\u0965\u0970\u0984\u098D\u098E\u0991\u0992\u09A9\u09B1\u09B3-\u09B5\u09BA\u09BB\u09C5\u09C6\u09C9\u09CA\u09CF-\u09D6\u09D8-\u09DB\u09DE\u09E4\u09E5\u09F2-\u09FB\u09FD\u09FF\u0A00\u0A04\u0A0B-\u0A0E\u0A11\u0A12\u0A29\u0A31\u0A34\u0A37\u0A3A\u0A3B\u0A3D\u0A43-\u0A46\u0A49\u0A4A\u0A4E-\u0A50\u0A52-\u0A58\u0A5D\u0A5F-\u0A65\u0A76-\u0A80\u0A84\u0A8E\u0A92\u0AA9\u0AB1\u0AB4\u0ABA\u0ABB\u0AC6\u0ACA\u0ACE\u0ACF\u0AD1-\u0ADF\u0AE4\u0AE5\u0AF0-\u0AF8\u0B00\u0B04\u0B0D\u0B0E\u0B11\u0B12\u0B29\u0B31\u0B34\u0B3A\u0B3B\u0B45\u0B46\u0B49\u0B4A\u0B4E-\u0B54\u0B58-\u0B5B\u0B5E\u0B64\u0B65\u0B70\u0B72-\u0B81\u0B84\u0B8B-\u0B8D\u0B91\u0B96-\u0B98\u0B9B\u0B9D\u0BA0-\u0BA2\u0BA5-\u0BA7\u0BAB-\u0BAD\u0BBA-\u0BBD\u0BC3-\u0BC5\u0BC9\u0BCE\u0BCF\u0BD1-\u0BD6\u0BD8-\u0BE5\u0BF0-\u0BFF\u0C0D\u0C11\u0C29\u0C3A-\u0C3C\u0C45\u0C49\u0C4E-\u0C54\u0C57\u0C5B-\u0C5F\u0C64\u0C65\u0C70-\u0C7F\u0C84\u0C8D\u0C91\u0CA9\u0CB4\u0CBA\u0CBB\u0CC5\u0CC9\u0CCE-\u0CD4\u0CD7-\u0CDD\u0CDF\u0CE4\u0CE5\u0CF0\u0CF3-\u0CFF\u0D0D\u0D11\u0D45\u0D49\u0D4F-\u0D53\u0D58-\u0D5E\u0D64\u0D65\u0D70-\u0D79\u0D80\u0D84\u0D97-\u0D99\u0DB2\u0DBC\u0DBE\u0DBF\u0DC7-\u0DC9\u0DCB-\u0DCE\u0DD5\u0DD7\u0DE0-\u0DE5\u0DF0\u0DF1\u0DF4-\u0E00\u0E3B-\u0E3F\u0E4F\u0E5A-\u0E80\u0E83\u0E85\u0E8B\u0EA4\u0EA6\u0EBE\u0EBF\u0EC5\u0EC7\u0ECE\u0ECF\u0EDA\u0EDB\u0EE0-\u0EFF\u0F01-\u0F17\u0F1A-\u0F1F\u0F2A-\u0F34\u0F36\u0F38\u0F3A-\u0F3D\u0F48\u0F6D-\u0F70\u0F85\u0F98\u0FBD-\u0FC5\u0FC7-\u0FFF\u104A-\u104F\u109E\u109F\u10C6\u10C8-\u10CC\u10CE\u10CF\u10FB\u1249\u124E\u124F\u1257\u1259\u125E\u125F\u1289\u128E\u128F\u12B1\u12B6\u12B7\u12BF\u12C1\u12C6\u12C7\u12D7\u1311\u1316\u1317\u135B\u135C\u1360-\u137F\u1390-\u139F\u13F6\u13F7\u13FE-\u1400\u166D\u166E\u1680\u169B-\u169F\u16EB-\u16ED\u16F9-\u16FF\u170D\u1715-\u171F\u1735-\u173F\u1754-\u175F\u176D\u1771\u1774-\u177F\u17D4-\u17D6\u17D8-\u17DB\u17DE\u17DF\u17EA-\u180A\u180E\u180F\u181A-\u181F\u1879-\u187F\u18AB-\u18AF\u18F6-\u18FF\u191F\u192C-\u192F\u193C-\u1945\u196E\u196F\u1975-\u197F\u19AC-\u19AF\u19CA-\u19CF\u19DA-\u19FF\u1A1C-\u1A1F\u1A5F\u1A7D\u1A7E\u1A8A-\u1A8F\u1A9A-\u1AA6\u1AA8-\u1AAF\u1AC1-\u1AFF\u1B4C-\u1B4F\u1B5A-\u1B6A\u1B74-\u1B7F\u1BF4-\u1BFF\u1C38-\u1C3F\u1C4A-\u1C4C\u1C7E\u1C7F\u1C89-\u1C8F\u1CBB\u1CBC\u1CC0-\u1CCF\u1CD3\u1CFB-\u1CFF\u1DFA\u1F16\u1F17\u1F1E\u1F1F\u1F46\u1F47\u1F4E\u1F4F\u1F58\u1F5A\u1F5C\u1F5E\u1F7E\u1F7F\u1FB5\u1FBD\u1FBF-\u1FC1\u1FC5\u1FCD-\u1FCF\u1FD4\u1FD5\u1FDC-\u1FDF\u1FED-\u1FF1\u1FF5\u1FFD-\u203E\u2041-\u2053\u2055-\u2070\u2072-\u207E\u2080-\u208F\u209D-\u20CF\u20F1-\u2101\u2103-\u2106\u2108\u2109\u2114\u2116-\u2118\u211E-\u2123\u2125\u2127\u2129\u212E\u213A\u213B\u2140-\u2144\u214A-\u214D\u214F-\u215F\u2189-\u24B5\u24EA-\u2BFF\u2C2F\u2C5F\u2CE5-\u2CEA\u2CF4-\u2CFF\u2D26\u2D28-\u2D2C\u2D2E\u2D2F\u2D68-\u2D6E\u2D70-\u2D7E\u2D97-\u2D9F\u2DA7\u2DAF\u2DB7\u2DBF\u2DC7\u2DCF\u2DD7\u2DDF\u2E00-\u2E2E\u2E30-\u3004\u3008-\u3020\u3030\u3036\u3037\u303D-\u3040\u3097\u3098\u309B\u309C\u30A0\u30FB\u3100-\u3104\u3130\u318F-\u319F\u31C0-\u31EF\u3200-\u33FF\u4DC0-\u4DFF\u9FFD-\u9FFF\uA48D-\uA4CF\uA4FE\uA4FF\uA60D-\uA60F\uA62C-\uA63F\uA673\uA67E\uA6F2-\uA716\uA720\uA721\uA789\uA78A\uA7C0\uA7C1\uA7CB-\uA7F4\uA828-\uA82B\uA82D-\uA83F\uA874-\uA87F\uA8C6-\uA8CF\uA8DA-\uA8DF\uA8F8-\uA8FA\uA8FC\uA92E\uA92F\uA954-\uA95F\uA97D-\uA97F\uA9C1-\uA9CE\uA9DA-\uA9DF\uA9FF\uAA37-\uAA3F\uAA4E\uAA4F\uAA5A-\uAA5F\uAA77-\uAA79\uAAC3-\uAADA\uAADE\uAADF\uAAF0\uAAF1\uAAF7-\uAB00\uAB07\uAB08\uAB0F\uAB10\uAB17-\uAB1F\uAB27\uAB2F\uAB5B\uAB6A-\uAB6F\uABEB\uABEE\uABEF\uABFA-\uABFF\uD7A4-\uD7AF\uD7C7-\uD7CA\uD7FC-\uD7FF\uE000-\uF8FF\uFA6E\uFA6F\uFADA-\uFAFF\uFB07-\uFB12\uFB18-\uFB1C\uFB29\uFB37\uFB3D\uFB3F\uFB42\uFB45\uFBB2-\uFBD2\uFD3E-\uFD4F\uFD90\uFD91\uFDC8-\uFDEF\uFDFC-\uFDFF\uFE10-\uFE1F\uFE30-\uFE32\uFE35-\uFE4C\uFE50-\uFE6F\uFE75\uFEFD-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF3E\uFF40\uFF5B-\uFF65\uFFBF-\uFFC1\uFFC8\uFFC9\uFFD0\uFFD1\uFFD8\uFFD9\uFFDD-\uFFFF]|\uD800[\uDC0C\uDC27\uDC3B\uDC3E\uDC4E\uDC4F\uDC5E-\uDC7F\uDCFB-\uDD3F\uDD75-\uDDFC\uDDFE-\uDE7F\uDE9D-\uDE9F\uDED1-\uDEDF\uDEE1-\uDEFF\uDF20-\uDF2C\uDF4B-\uDF4F\uDF7B-\uDF7F\uDF9E\uDF9F\uDFC4-\uDFC7\uDFD0\uDFD6-\uDFFF]|\uD801[\uDC9E\uDC9F\uDCAA-\uDCAF\uDCD4-\uDCD7\uDCFC-\uDCFF\uDD28-\uDD2F\uDD64-\uDDFF\uDF37-\uDF3F\uDF56-\uDF5F\uDF68-\uDFFF]|\uD802[\uDC06\uDC07\uDC09\uDC36\uDC39-\uDC3B\uDC3D\uDC3E\uDC56-\uDC5F\uDC77-\uDC7F\uDC9F-\uDCDF\uDCF3\uDCF6-\uDCFF\uDD16-\uDD1F\uDD3A-\uDD7F\uDDB8-\uDDBD\uDDC0-\uDDFF\uDE04\uDE07-\uDE0B\uDE14\uDE18\uDE36\uDE37\uDE3B-\uDE3E\uDE40-\uDE5F\uDE7D-\uDE7F\uDE9D-\uDEBF\uDEC8\uDEE7-\uDEFF\uDF36-\uDF3F\uDF56-\uDF5F\uDF73-\uDF7F\uDF92-\uDFFF]|\uD803[\uDC49-\uDC7F\uDCB3-\uDCBF\uDCF3-\uDCFF\uDD28-\uDD2F\uDD3A-\uDE7F\uDEAA\uDEAD-\uDEAF\uDEB2-\uDEFF\uDF1D-\uDF26\uDF28-\uDF2F\uDF51-\uDFAF\uDFC5-\uDFDF\uDFF7-\uDFFF]|\uD804[\uDC47-\uDC65\uDC70-\uDC7E\uDCBB-\uDCCF\uDCE9-\uDCEF\uDCFA-\uDCFF\uDD35\uDD40-\uDD43\uDD48-\uDD4F\uDD74\uDD75\uDD77-\uDD7F\uDDC5-\uDDC8\uDDCD\uDDDB\uDDDD-\uDDFF\uDE12\uDE38-\uDE3D\uDE3F-\uDE7F\uDE87\uDE89\uDE8E\uDE9E\uDEA9-\uDEAF\uDEEB-\uDEEF\uDEFA-\uDEFF\uDF04\uDF0D\uDF0E\uDF11\uDF12\uDF29\uDF31\uDF34\uDF3A\uDF45\uDF46\uDF49\uDF4A\uDF4E\uDF4F\uDF51-\uDF56\uDF58-\uDF5C\uDF64\uDF65\uDF6D-\uDF6F\uDF75-\uDFFF]|\uD805[\uDC4B-\uDC4F\uDC5A-\uDC5D\uDC62-\uDC7F\uDCC6\uDCC8-\uDCCF\uDCDA-\uDD7F\uDDB6\uDDB7\uDDC1-\uDDD7\uDDDE-\uDDFF\uDE41-\uDE43\uDE45-\uDE4F\uDE5A-\uDE7F\uDEB9-\uDEBF\uDECA-\uDEFF\uDF1B\uDF1C\uDF2C-\uDF2F\uDF3A-\uDFFF]|\uD806[\uDC3B-\uDC9F\uDCEA-\uDCFE\uDD07\uDD08\uDD0A\uDD0B\uDD14\uDD17\uDD36\uDD39\uDD3A\uDD44-\uDD4F\uDD5A-\uDD9F\uDDA8\uDDA9\uDDD8\uDDD9\uDDE2\uDDE5-\uDDFF\uDE3F-\uDE46\uDE48-\uDE4F\uDE9A-\uDE9C\uDE9E-\uDEBF\uDEF9-\uDFFF]|\uD807[\uDC09\uDC37\uDC41-\uDC4F\uDC5A-\uDC71\uDC90\uDC91\uDCA8\uDCB7-\uDCFF\uDD07\uDD0A\uDD37-\uDD39\uDD3B\uDD3E\uDD48-\uDD4F\uDD5A-\uDD5F\uDD66\uDD69\uDD8F\uDD92\uDD99-\uDD9F\uDDAA-\uDEDF\uDEF7-\uDFAF\uDFB1-\uDFFF]|\uD808[\uDF9A-\uDFFF]|\uD809[\uDC6F-\uDC7F\uDD44-\uDFFF]|[\uD80A\uD80B\uD80E-\uD810\uD812-\uD819\uD824-\uD82B\uD82D\uD82E\uD830-\uD833\uD837\uD839\uD83D\uD83F\uD87B-\uD87D\uD87F\uD885-\uDB3F\uDB41-\uDBFF][\uDC00-\uDFFF]|\uD80D[\uDC2F-\uDFFF]|\uD811[\uDE47-\uDFFF]|\uD81A[\uDE39-\uDE3F\uDE5F\uDE6A-\uDECF\uDEEE\uDEEF\uDEF5-\uDEFF\uDF37-\uDF3F\uDF44-\uDF4F\uDF5A-\uDF62\uDF78-\uDF7C\uDF90-\uDFFF]|\uD81B[\uDC00-\uDE3F\uDE80-\uDEFF\uDF4B-\uDF4E\uDF88-\uDF8E\uDFA0-\uDFDF\uDFE2\uDFE5-\uDFEF\uDFF2-\uDFFF]|\uD821[\uDFF8-\uDFFF]|\uD823[\uDCD6-\uDCFF\uDD09-\uDFFF]|\uD82C[\uDD1F-\uDD4F\uDD53-\uDD63\uDD68-\uDD6F\uDEFC-\uDFFF]|\uD82F[\uDC6B-\uDC6F\uDC7D-\uDC7F\uDC89-\uDC8F\uDC9A-\uDC9C\uDC9F-\uDFFF]|\uD834[\uDC00-\uDD64\uDD6A-\uDD6C\uDD73-\uDD7A\uDD83\uDD84\uDD8C-\uDDA9\uDDAE-\uDE41\uDE45-\uDFFF]|\uD835[\uDC55\uDC9D\uDCA0\uDCA1\uDCA3\uDCA4\uDCA7\uDCA8\uDCAD\uDCBA\uDCBC\uDCC4\uDD06\uDD0B\uDD0C\uDD15\uDD1D\uDD3A\uDD3F\uDD45\uDD47-\uDD49\uDD51\uDEA6\uDEA7\uDEC1\uDEDB\uDEFB\uDF15\uDF35\uDF4F\uDF6F\uDF89\uDFA9\uDFC3\uDFCC\uDFCD]|\uD836[\uDC00-\uDDFF\uDE37-\uDE3A\uDE6D-\uDE74\uDE76-\uDE83\uDE85-\uDE9A\uDEA0\uDEB0-\uDFFF]|\uD838[\uDC07\uDC19\uDC1A\uDC22\uDC25\uDC2B-\uDCFF\uDD2D-\uDD2F\uDD3E\uDD3F\uDD4A-\uDD4D\uDD4F-\uDEBF\uDEFA-\uDFFF]|\uD83A[\uDCC5-\uDCCF\uDCD7-\uDCFF\uDD4C-\uDD4F\uDD5A-\uDFFF]|\uD83B[\uDC00-\uDDFF\uDE04\uDE20\uDE23\uDE25\uDE26\uDE28\uDE33\uDE38\uDE3A\uDE3C-\uDE41\uDE43-\uDE46\uDE48\uDE4A\uDE4C\uDE50\uDE53\uDE55\uDE56\uDE58\uDE5A\uDE5C\uDE5E\uDE60\uDE63\uDE65\uDE66\uDE6B\uDE73\uDE78\uDE7D\uDE7F\uDE8A\uDE9C-\uDEA0\uDEA4\uDEAA\uDEBC-\uDFFF]|\uD83C[\uDC00-\uDD2F\uDD4A-\uDD4F\uDD6A-\uDD6F\uDD8A-\uDFFF]|\uD83E[\uDC00-\uDFEF\uDFFA-\uDFFF]|\uD869[\uDEDE-\uDEFF]|\uD86D[\uDF35-\uDF3F]|\uD86E[\uDC1E\uDC1F]|\uD873[\uDEA2-\uDEAF]|\uD87A[\uDFE1-\uDFFF]|\uD87E[\uDE1E-\uDFFF]|\uD884[\uDF4B-\uDFFF]|\uDB40[\uDC00-\uDCFF\uDDF0-\uDFFF]/g;
         function slugify(text, usedSlugs) {
             const base = String(text).toLowerCase().replace(SLUG_REMOVE_RE, '').replace(/ /g, '-') || 'section';
-            let unique = base, i = 1;
+            // 每个名字记住下一个该试的序号。原来重名时总从 -1 重新试起，8000 个「小结」就是 3200 万次查表、2.4 秒。
+            // 用过的名字不会再空出来，所以接着上次的序号试，结果一样。
+            const next = usedSlugs.next ||= new Map();
+            let unique = base, i = next.get(base) || 1;
             while (usedSlugs.has(unique)) unique = `${base}-${i++}`;
+            next.set(base, i);
             usedSlugs.add(unique);
             return unique;
         }
@@ -1188,10 +1264,13 @@
         }
         function fmtTime(ts) {
             const d = new Date(ts);
+            if (isNaN(d)) return '时间未知';   // 别处导出的备份里可能没有时间，不能显示成 Invalid Date、NaN月NaN日
             const p = n => String(n).padStart(2, '0');
             const today = new Date();
             const sameDay = d.toDateString() === today.toDateString();
-            return (sameDay ? '今天' : `${d.getMonth() + 1}月${d.getDate()}日`) + ` ${p(d.getHours())}:${p(d.getMinutes())}`;
+            // 不是今年的带上年份，不然去年和今年的「12月3日」分不出来
+            const year = d.getFullYear() === today.getFullYear() ? '' : d.getFullYear() + '年';
+            return (sameDay ? '今天' : `${year}${d.getMonth() + 1}月${d.getDate()}日`) + ` ${p(d.getHours())}:${p(d.getMinutes())}`;
         }
         // 把文字下载成文件。iPhone Safari 13 起支持 a[download]，会弹出「下载」确认
         function downloadText(filename, text, mime) {
@@ -1261,7 +1340,7 @@
             if(prevState==='edit'){releaseView(editorPreview);editorTextarea.value='';originalContent=''}
             if(prevState!=='home')releaseFiles();
             if (prevState === 'read') { saveReadPos(); lastReadScroll = vRead.scrollTop; }
-            if(prevState==='read'){releaseView(readerContent);draftBarSlot.replaceChildren();tocContent.replaceChildren();tocLinks=[];hasToc=false;}
+            if(prevState==='read'){releaseView(readerContent,newState==='edit');draftBarSlot.replaceChildren();tocContent.replaceChildren();tocLinks=[];hasToc=false;}
             // 离开阅读页：还在跑的分块渲染作废，别在藏起来的阅读区里接着跑、跟编辑页抢主线程（审查查出）。
             // 回到阅读页时总会重新渲染一遍，不靠这次的结果
             if (prevState === 'read' && newState !== 'read') renderSeqs.set(readerContent, (renderSeqs.get(readerContent) || 0) + 1);
@@ -1320,7 +1399,7 @@
                     lsSet('mdr-open-stats', JSON.stringify({ first: Math.round(first), done: Math.round(performance.now() - openStart) }));
                 }
                 if (!backToEditSpot) offerResume();
-                updateTocActive();
+                updateTocActive();refreshFind();
                 enablePosSaveSoon();
                 // 分块渲染时人可以边出边读，那几秒里滚动不记位置（内容还没长全，记下的比例不准）。
                 // 渲染期间人自己滚过，就当这次滚过：离开时照常记下读到哪（第一轮审查查出原来这一段读的会丢）。
@@ -1387,7 +1466,7 @@
                 <div class="history-info">
                     <span class="history-title">${pinIcon}<span class="history-name">${escapeHtml(file.title)}</span></span>
                     ${extraLine != null ? `<span class="history-snippet">${escapeHtml(extraLine)}</span>` : ''}
-                    <span class="history-date">${new Date(file.timestamp).toLocaleString()}</span>
+                    <span class="history-date">${fmtTime(file.timestamp)}</span>
                 </div>
                 <button class="history-more-btn" aria-label="更多操作"><i class="fas fa-ellipsis-h"></i></button>
             `;
@@ -1429,7 +1508,7 @@
                     <div class="folder-info">
                         <i class="fas fa-chevron-right"></i>
                         <i class="fas fa-folder folder-icon"></i>
-                        <span class="folder-name">${escapeHtml(paths.get(folder.id)||folder.name)}</span>
+                        <span class="folder-name" title="${escapeHtml(paths.get(folder.id) || folder.name)}">${escapeHtml(folder.name)}${folder.parent && paths.has(folder.parent) ? `<small class="folder-parent">${escapeHtml(paths.get(folder.parent))}</small>` : ''}</span>
                     </div>
                     <div class="folder-actions">
                         <button class="folder-btn rename-btn" title="重命名"><i class="fas fa-pen"></i></button>
@@ -1446,7 +1525,7 @@
                 header.querySelector('.rename-btn').onclick = async (e) => {
                     e.stopPropagation();
                     const newName = await promptAsk('重命名文件夹', folder.name, '完成');
-                    if (newName) mutateDB(db => { const f = db.folders.find(x => x.id === fid); if (!f) return false; f.name = newName; });
+                    if (newName) renameFolder(fid, newName);
                 };
 
                 if (folder.id !== 'root') {
@@ -1670,7 +1749,7 @@
         // ================= 顶部全局事件监听 =================
         document.getElementById('btn-new-folder').onclick = async () => {
             const name = await promptAsk('新建文件夹', '', '创建', '文件夹名称');
-            if (name) mutateDB(db => { db.folders.push({ id: 'folder_' + newId(), name, isOpen: true, isPinned: false }); });
+            if (name) mutateDB(db => { assertFreeName(db, name, null); db.folders.push({ id: 'folder_' + newId(), name, isOpen: true, isPinned: false }); });
         };
 
         let tooltipTimer;
@@ -1726,7 +1805,7 @@
         headerUI.btnReadMore.onclick = () => {
             const isDark = document.body.getAttribute('data-theme') === 'dark';
             showActionMenu([
-                item('文内查找',()=>{findInside('');el('find-text').focus()},'magnifying-glass'),
+                item('文内查找',openFind,'magnifying-glass'),
                 ...(currentFile.content instanceof Blob?[]:[{ text: '编辑文档', icon: 'fas fa-edit', action: () => switchState('edit') },
                 { text: '复制全文', icon: 'fas fa-copy', action: () => copyContent(null) }]),
                 { text: '下载为 .md 文件', icon: 'fas fa-download', action: () => downloadCurrent() },
@@ -1828,10 +1907,7 @@
 
         function copyContent(btnRef) {
             if(currentFile.content instanceof Blob)return notify('请下载原文件或选择当前页文字复制');
-            navigator.clipboard.writeText(currentFile.content).then(() => {
-                if (btnRef) { btnRef.innerHTML = '<i class="fas fa-check"></i>'; setTimeout(() => btnRef.innerHTML = '<i class="fas fa-copy"></i>', 2000); }
-                else notify('已复制全文');
-            }, () => notify('复制失败：浏览器不允许访问剪贴板'));
+            return copyText(currentFile.content, btnRef, '已复制全文');
         }
 
         document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { saveDraftNow(); if (currentState === 'read') saveReadPos(); } });
@@ -1845,7 +1921,10 @@
         let posSaveEnabled = false, posDirty = false, posEnableTimer = null, posSaveTimer = null;
         function readAllPos() { try { return JSON.parse(lsGet(POS_KEY) || '{}') || {}; } catch (_) { return {}; } }
         function getReadPos(id) { const p = readAllPos()[id]; return p && typeof p.r === 'number' ? p : null; }
-        function removeReadPos(id) { const all = readAllPos(); if (all[id]) { delete all[id]; lsSet(POS_KEY, JSON.stringify(all)); } }
+        function removeReadPos(...ids) {
+            const all = readAllPos(), hit = ids.filter(id => all[id]);
+            if (hit.length) { hit.forEach(id => delete all[id]); lsSet(POS_KEY, JSON.stringify(all)); }
+        }
         // 程序自己设滚动位置（换文档回到顶部、重新渲染）时不记，免得把上次读到的位置冲成 0
         function disablePosSave() { posSaveEnabled = false; posDirty = false; clearTimeout(posEnableTimer); clearTimeout(posSaveTimer); posSaveTimer = null; }
         function enablePosSaveSoon() { clearTimeout(posEnableTimer); posEnableTimer = setTimeout(() => { posSaveEnabled = true; }, 300); }
@@ -1854,11 +1933,9 @@
             if (max <= 0) return null;
             const kids = readerContent.children;
             const vTop = vRead.getBoundingClientRect().top;
-            let i = -1, f = 0;
-            for (let k = 0; k < kids.length; k++) {
-                const r = kids[k].getBoundingClientRect();
-                if (r.bottom > vTop + 1) { i = k; f = r.height > 0 ? Math.min(1, Math.max(0, (vTop - r.top) / r.height)) : 0; break; }
-            }
+            let i = firstNot(kids, x => x, r => r.bottom <= vTop + 1), f = 0;
+            if (i === kids.length) i = -1;
+            else { let r = kids[i].getBoundingClientRect(); while (r.bottom <= vTop + 1 && i + 1 < kids.length) r = kids[++i].getBoundingClientRect(); f = r.height > 0 ? Math.min(1, Math.max(0, (vTop - r.top) / r.height)) : 0; }
             return { i, f: +f.toFixed(4), n: kids.length, r: +(vRead.scrollTop / max).toFixed(4), t: Date.now() };
         }
         // 记在「阅读区此刻显示的那篇」（lastReadFileId）名下，不用 currentFile：换文档时 openDoc 先把 currentFile
@@ -1912,8 +1989,9 @@
         // 首页「继续阅读」：上次在看的那篇 + 读到百分之几
         function renderHomeContinue() {
             homeContinue.innerHTML = '';
+            offerFreshDraft();
             const id = lsGet('mf-last-doc');
-            const file = id && getDB().files.find(f => f.id === id);
+            const file = id && byId.get(id);
             if (!file) return;
             const pos = getReadPos(id);
             const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'continue-btn';
@@ -1923,6 +2001,23 @@
             const title = document.createElement('span'); title.className = 'ct'; title.textContent = file.title;
             btn.append(label, title);
             btn.onclick = () => openDoc(id, { jump: true });
+            homeContinue.prepend(btn);
+        }
+        // 上次新建、写了一半就被关掉的文档（见 edit.js 的 orphanDrafts）
+        let freshDraftSeq = 0;
+        async function offerFreshDraft() {
+            const seq = ++freshDraftSeq;
+            if (!library) return;
+            const list = await orphanDrafts().catch(() => []);
+            if (!list.length || seq !== freshDraftSeq || currentState !== 'home') return;
+            const d = list[0], btn = document.createElement('button'); btn.type = 'button'; btn.className = 'continue-btn fresh-draft';
+            const label = document.createElement('span'); label.className = 'cl';
+            label.innerHTML = '<i class="fas fa-pen"></i>';
+            label.appendChild(document.createTextNode(' 还没保存的新文档 · ' + fmtTime(d.at)));
+            const title = document.createElement('span'); title.className = 'ct';
+            title.textContent = d.title + (list.length > 1 ? `（另有 ${list.length - 1} 份在草稿箱）` : '');
+            btn.append(label, title);
+            btn.onclick = () => resumeFreshDraft(d);
             homeContinue.appendChild(btn);
         }
 
@@ -1968,6 +2063,22 @@
         let lastRenderCost = 0; // 上一次编辑预览「解析 + 写进页面」花了多少毫秒，决定下一次要不要等打字停顿
 
 
+        // 复制到剪贴板。局域网 http 地址打开时没有 navigator.clipboard，用老办法（选中隐藏文本框再复制）；都不行才报失败
+        async function copyText(text, btn, okMessage) {
+            let ok = false;
+            try { await navigator.clipboard.writeText(text); ok = true; }
+            catch (_) {
+                const ta = document.createElement('textarea'), focused = document.activeElement;
+                ta.value = text; ta.readOnly = true; ta.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0';
+                document.body.append(ta); ta.select();
+                try { ok = document.execCommand('copy'); } catch (__) {}
+                ta.remove(); focused?.focus?.({ preventScroll: true });
+            }
+            if (!ok) notify('复制失败：浏览器不允许访问剪贴板');
+            else if (btn) { btn.innerHTML = '<i class="fas fa-check"></i>'; setTimeout(() => { btn.innerHTML = '<i class="fas fa-copy"></i>'; }, 2000); }
+            else if (okMessage) notify(okMessage);
+            return ok;
+        }
         function decorateRendered(root, usedSlugs) {
             // 标题锚点：使用 GitHub 风格 slug，支持文档内 [文字](#标题) 跳转。
             // 脚注区自带的「脚注」标题已经有 id（脚注链接靠它），不动。
@@ -1986,6 +2097,15 @@
                 a.rel = 'noopener noreferrer';
             });
 
+            // 手机上的宽表格：列一多，浏览器会把每列压到一两个字宽、一格竖着排十几行。
+            // 四列以上、内容较长的列给一个最小宽度，放不下就横着滑（表格本来就能横滑）
+            root.querySelectorAll('table').forEach((table) => {
+                const heads = table.tHead?.rows[0]?.cells;
+                if (!heads || heads.length < 4) return;
+                const rows = [...table.rows].slice(0, 12);
+                for (let c = 0; c < heads.length; c++) if (rows.some(r => (r.cells[c]?.textContent.trim().length || 0) > 5)) heads[c].classList.add('roomy');
+            });
+
             // 代码块复制按钮：用外层 wrapper 承载按钮，避免 pre 横向滚动时按钮跟着移动
             root.querySelectorAll('pre code').forEach((block) => {
                 const pre = block.parentNode;
@@ -1993,7 +2113,7 @@
                 const copyBtn = document.createElement('button'); copyBtn.className = 'copy-code-btn'; copyBtn.innerHTML = '<i class="fas fa-copy"></i>';
                 copyBtn.setAttribute('aria-label', '复制代码');
 
-                copyBtn.onclick = () => { navigator.clipboard.writeText(block.textContent).then(() => { copyBtn.innerHTML = '<i class="fas fa-check"></i>'; setTimeout(() => copyBtn.innerHTML = '<i class="fas fa-copy"></i>', 2000); }); };
+                copyBtn.onclick = () => copyText(block.textContent, copyBtn);
                 const wrapper = document.createElement('div');
                 wrapper.className = 'code-block-wrapper';
                 pre.parentNode.insertBefore(wrapper, pre);
@@ -2036,7 +2156,7 @@
             return els;
         }
 
-        function tagBlockDetails(target, blocks, src) {
+        function tagBlockDetails(target, blocks, src, shift = 0) {
             // 按 raw 在源码里的出现位置定位每个列表项。cursor 是"从哪里开始往后找"的游标，
             // 必须严格随文档顺序推进——否则内容完全相同的两行（判断题这种高度重复的文档里
             // 很常见）会被一起匹配到最前面那一处，行号全部算错。
@@ -2053,7 +2173,7 @@
                     if (idx === -1) idx = cursor;
                     const li = listEl.children[j];
                     if (li && li.tagName === 'LI') {
-                        li.dataset.startLine = lineOf(idx);
+                        li.dataset.startLine = lineOf(idx) + shift;
                         // 嵌套列表：item.tokens 里 type==='list' 的那些，按顺序对应这个 li 底下的 ul/ol
                         const nestedEls = Array.from(li.children).filter(c => c.tagName === 'UL' || c.tagName === 'OL');
                         (item.tokens || []).filter(t => t.type === 'list').forEach((nt, k) => {
@@ -2084,12 +2204,11 @@
         // 父列表项 <= 子项），所以"取最后一个 <= 光标行"可以遇到更大的就 break。
         // 渲染不出任何元素的块（链接定义、HTML 注释、脚注定义）没有位置可去，跳过，落到前一个点上。
         function locatePreviewLine(container, line) {
-            let hit = null;
-            for (const point of container.querySelectorAll('[data-start-line]')) {
-                if (Number(point.dataset.startLine) > line) break;
-                if (point.classList.contains('kb-block-mark') && !blockElements(point).length) continue;
-                hit = point;
-            }
+            // 行号从上到下不减，二分找最后一个不晚于光标行的，再往回跳过没有内容的（原来从头数到光标处，文末打字时要数几万个）
+            const points = container.querySelectorAll('[data-start-line]');
+            let hit = null, lo = 0, hi = points.length;
+            while (lo < hi) { const mid = (lo + hi) >> 1; if (Number(points[mid].dataset.startLine) > line) hi = mid; else lo = mid + 1; }
+            for (let i = lo - 1; i >= 0 && !hit; i--) if (!points[i].classList.contains('kb-block-mark') || blockElements(points[i]).length) hit = points[i];
             if (!hit) hit = Array.from(container.querySelectorAll('.kb-block-mark')).find(m => blockElements(m).length) || null;
             if (!hit) return null;
             let flash, top, height;
@@ -2206,16 +2325,25 @@
 
         // 高亮「当前读到的这一节」：视口顶部往下 80px 以内最后一个标题；滚到底时取最后一个露出来的
         let activeTocLink = null;
+        // 位置从上到下排好的一串元素里，第一个「不满足」的是第几个（二分）。滚动时每一帧都要找「现在读到哪」，
+        // 原来从头一个个量过去：1 MB 的文档每帧 16 ms，光这一项就把 60 帧掉成 30 帧。
+        // 藏着的元素（收起的折叠块里）量出来全是 0，不能拿来判断，往后找最近一个看得见的代替。
+        function firstNot(list, elementOf, holds) {
+            let lo = 0, hi = list.length;
+            while (lo < hi) {
+                const mid = (lo + hi) >> 1;
+                let k = mid, r;
+                for (; k < hi; k++) { r = elementOf(list[k]).getBoundingClientRect(); if (r.width || r.height || r.top) break; }
+                if (k < hi && holds(r)) lo = k + 1; else hi = mid;
+            }
+            return lo;
+        }
         function updateTocActive() {
             if (currentState !== 'read' || !tocLinks.length) return;
             const vr = vRead.getBoundingClientRect();
             const atBottom = vRead.scrollTop + vRead.clientHeight >= vRead.scrollHeight - 2;
-            let cur = null;
-            for (const t of tocLinks) {
-                const top = t.h.getBoundingClientRect().top;
-                if (top <= vr.top + 80 || (atBottom && top < vr.bottom)) cur = t; else break;
-            }
-            setActiveTocLink(cur ? cur.link : null);
+            const i = firstNot(tocLinks, t => t.h, r => r.top <= vr.top + 80 || (atBottom && r.top < vr.bottom)) - 1;
+            setActiveTocLink(i >= 0 ? tocLinks[i].link : null);
         }
         // 阅读页、编辑页共用：换高亮的那一条，它滚出目录栏可视范围时把它带回来（只滚目录栏自己）
         function setActiveTocLink(link) {
@@ -2249,7 +2377,7 @@
             clearTimeout(editTocTimer); editTocTimer = null;
             tocContent.innerHTML = ''; editTocLinks = []; activeTocLink = null; editTocKey = null;
         }
-        let entityDecoder = null, tocMarked = null;
+        let entityDecoder = null;
         function plainInline(tokens) {
             let s = '';
             for (const t of tokens || []) {
@@ -2277,21 +2405,19 @@
             const fmChars = value.length - stripFrontMatter(value).length;
             const body = value.slice(fmChars);
             const fmLines = (value.slice(0, fmChars).match(/\n/g) || []).length;
-            let tokens;
+            let tokens, starts;
             try {
-                tocMarked = tocMarked || new marked.Marked({ gfm: true, breaks: true }, { extensions: [mathBlockExtension, mathExtension] });
                 if(!/^ {0,3}(?:#{1,4}(?:[ \t]|$)|(?:=+|-+)[ \t]*$)/m.test(body))return [];
-                const lexer=new marked.Lexer(tocMarked.defaults);
-                tokens=lexer.blockTokens(body);
+                const {lexer,top,log}=blockLex(body);   // 跟预览切分用同一次分词，大文档停顿一次不用分两遍
+                tokens=top;starts=tokenStarts(top.length,log);
                 for(const t of tokens)if(t.type==='heading')t.tokens=lexer.inlineTokens(t.text);
             } catch (_) { return []; }
             const out = [];
-            const walk = makeLineWalker(body);
-            for (const t of tokens) {
-                const raw = t.raw || '';
-                if (!raw) continue;
-                const { idx, line } = walk(raw);
+            const lineAt = lineCounter(body);
+            for (let k = 0; k < tokens.length; k++) {
+                const t = tokens[k];
                 if (t.type !== 'heading' || t.depth > 4) continue;
+                const idx = starts[k], line = lineAt(idx);
                 // 标题里只有 HTML 标签、没有字（比如只放了一个锚点 <a id="x"></a>）：没有可显示的字，不收
                 const text = (Array.isArray(t.tokens) ? plainInline(t.tokens) : t.text || '').trim();
                 if (!text) continue;
@@ -2443,14 +2569,34 @@
         function handleHashLink(e, container, pane) {
             const a = e.target.closest && e.target.closest('a[href^="#"]');
             if (!a || !container.contains(a)) return;
-            let id = a.getAttribute('href').slice(1);
-            try { id = decodeURIComponent(id); } catch (_) {}
-            if (!id) return;
-            if (renderChunked.flushNow) renderChunked.flushNow();
-            const t = container.querySelector(`[id="${CSS.escape(id)}"]`);
-            if (!t) return;
+            const id = a.getAttribute('href').slice(1);
             e.preventDefault();
-            scrollToInPane(t, pane);
+            if (renderChunked.flushNow) renderChunked.flushNow();
+            if (!jumpToAnchor(container, pane, id)) notify('这篇里没有找到对应的章节');
+        }
+        // 找锚点。先按写的原样找；找不到再放宽：<a name="…">、大小写不同、没按规则转写（空格、标点）的标题文字。
+        // GitHub 上这些写法都能跳，原来在这里点了没有任何反应。
+        function findAnchor(container, id) {
+            try { id = decodeURIComponent(id); } catch (_) {}
+            const exact = container.querySelector(`[id="${CSS.escape(id)}"]`) || container.querySelector(`a[name="${CSS.escape(id)}"]`);
+            if (exact) return exact;
+            const low = id.toLowerCase(), slug = slugify(id, new Set());
+            for (const e of container.querySelectorAll('[id], a[name]')) {
+                const name = (e.id || e.getAttribute('name')).toLowerCase();
+                if (name === low || name === slug) return e;
+            }
+            return null;
+        }
+        function jumpToAnchor(container, pane, id, smooth = true) {
+            const t = findAnchor(container, id);
+            if (t) {
+                for (let d = t.closest('details'); d; d = d.parentElement.closest('details')) d.open = true;   // 目标在收起的折叠块里
+                scrollToInPane(t, pane, smooth);
+                return true;
+            }
+            if (id && id.toLowerCase() !== 'top') return false;
+            pane.scrollTo({ top: 0, behavior: smooth ? 'smooth' : 'auto' });   // 「#」和「#top」是回到开头（HTML 规范）
+            return true;
         }
         readerContent.addEventListener('click', e => handleHashLink(e, readerContent, vRead));
         editorPreview.addEventListener('click', e => handleHashLink(e, editorPreview, previewPane));
@@ -2515,7 +2661,8 @@
             previewDirty = true;
             clearTimeout(previewTimer);
             if (!previewVisible()) return;
-            previewTimer = setTimeout(flushPreview, immediate || lastRenderCost < 30 ? 0 : 150);
+            // 越慢的文档等得越久一点：手机上一次要 1 秒的话，刚停 0.15 秒就开始只会跟打字抢
+            previewTimer = setTimeout(flushPreview, immediate || lastRenderCost < 30 ? 0 : Math.max(150, Math.min(1200, lastRenderCost)));
         }
         async function flushPreview() {
             clearTimeout(previewTimer);
@@ -2613,9 +2760,10 @@
             if (!(await confirmLeaveEdit())) return;
             const title = await promptAsk('新建文档', '未命名文档', '创建', '文档名称');
             if (!title) return;
-            const file={id:uid(),title,content:'# '+title+'\n\n',folderId:'root',fresh:true};
-            if (!file) return;
-            currentFile = { ...file }; closeDrawer(); switchState('edit');
+            // 正看着某个分类时新建，就建在这个分类里（原来一律进默认文件夹，建完在眼前的列表里却找不到）
+            const folderId = shownFolder();
+            currentFile = { id: uid(), title, content: '# ' + title + '\n\n', folderId, fresh: true };
+            closeDrawer(); switchState('edit');
         };
 
         // 示例文档固定 id。已经有了就直接打开（原来每次都用默认内容覆盖，你改过的示例会被悄悄改回去，P3-14）；
@@ -2748,6 +2896,7 @@
 
         function setTheme(isDark) {
             document.body.setAttribute('data-theme', isDark ? 'dark' : 'light');
+            document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';   // 滚动条、下拉列表这些浏览器自己画的部分也跟着变
             headerUI.btnTheme.innerHTML = isDark ? '<i class="fas fa-sun"></i>' : '<i class="fas fa-moon"></i>';
             mdStyleLink.href = `vendor/github-markdown-css/github-markdown-${isDark ? 'dark' : 'light'}.css`;
             hljsStyleLink.href = `vendor/@highlightjs/cdn-assets/styles/${isDark ? 'github-dark' : 'github'}.min.css`;
@@ -2774,6 +2923,7 @@
     <script src="stream.js"></script>
     <script src="render.js"></script>
     <script src="engine.js"></script>
+    <script src="preview.js"></script>
     <script src="start.js"></script>
 </body>
 </html>

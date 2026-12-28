@@ -1,11 +1,14 @@
-const el=id=>document.getElementById(id);
+// 界面上的固定元素在载入时一次认好（这时还没有任何正文）。不能用到时再按 id 找：正文标题的锚点 id 由标题文字生成，
+// 一篇有「# Match count」的文档会冒名顶替查找框的计数，查找结果就写进了正文标题里。
+const fixed=new Map([...document.querySelectorAll('[id]')].map(n=>[n.id,n]));
+const el=id=>fixed.get(id)||document.getElementById(id);
 function button(label,action,cls=''){
     const b=document.createElement('button'); b.type='button';b.className=cls;b.textContent=label;b.onclick=action;return b;
 }
 function icon(name){const i=document.createElement('i');i.className='fas fa-'+name;return i}
 function item(text,action,ic='file',danger=false){return {text,action,icon:'fas fa-'+ic,danger}}
 const labelRow=text=>({text,isTitle:true});
-const sizeText=n=>n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?Math.ceil(n/1024)+' KB':(n||0)+' B';
+const sizeText=n=>n>=1073741824?(n/1073741824).toFixed(1)+' GB':n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?Math.ceil(n/1024)+' KB':(n||0)+' B';
 function picker(title,items){
     if(!items.length){notify('暂无可选项');return}
     showActionMenu([labelRow(title)]);
@@ -19,7 +22,7 @@ function picker(title,items){
         function append(){
             more.remove();
             for(const x of matches.slice(n,n+50)){
-                const b=button(x.text,()=>{closeActionMenu();x.action()},'action-item');b.prepend(icon(x.ic||'folder'));list.append(b);
+                const b=button(x.text,()=>{closeActionMenu();x.action()},'action-item'+(x.danger?' danger':''));b.prepend(icon(x.ic||'folder'));list.append(b);
             }
             n+=50;if(n<matches.length)list.append(more);
         }
@@ -45,6 +48,8 @@ async function tagsFor(ids) {
     if(await mutateDB(db=>db.files.forEach(f=>{if(ids.has(f.id))f.tags=[...new Set([...(ids.size>1?f.tags||[]:[]),...tags])]})))stopBatch();
 }
 let view='all',batchMode=false,chosen=new Set(),resultRows=[],focusRow=-1,serial=0,worker,requestTarget,queryTimer,paintedRows=()=>{};
+// 首页正看着哪个分类。新建、打开文件就放进这里；在别的页面时看不见分类，一律放默认文件夹
+const shownFolder=()=>currentState==='home'&&view.startsWith('folder:')&&paths.has(view.slice(7))?view.slice(7):'root';
 const queryInput=el('global-query'), results=el('results'), filters=el('filter-fields');
 function stopBatch(){chosen.clear();batchMode=false;drawHome()}
 function setView(id){
@@ -57,19 +62,32 @@ function folderCounts(){
     for(const f of getDB().files)for(let id=f.folderId;id;id=parents.get(id))counts.set(id,1+(counts.get(id)||0));
     return counts;
 }
+// 新建、改名、移动都走同一条规矩：同一层里不能重名。原来只有首页的「新建分类」查，侧边栏新建、改名、移动都能造出重名。
+function assertFreeName(db,name,parent,self){
+    if(db.folders.some(f=>f.id!==self&&f.id!=='root'&&(f.parent||null)===(parent||null)&&f.name===name))throw Error('同一层已有名为「'+name+'」的分类');
+}
 async function newCategory(parent=null){
     const name=await promptAsk(parent?'新建子分类':'新建分类','','创建','分类名称');
     if(name)await mutateDB(db=>{
-        if(db.folders.some(f=>(f.parent||null)===parent&&f.name===name))throw Error('已有同名分类');
+        assertFreeName(db,name,parent);
         db.folders.push({id:uid(),parent,name,isOpen:true});
     });
 }
+const renameFolder=(id,name)=>mutateDB(db=>{
+    const f=db.folders.find(x=>x.id===id);if(!f)return false;
+    if(id!=='root')assertFreeName(db,name,f.parent,id);
+    f.name=name;
+});
+const isUnder=(id,ancestor)=>{for(let cur=id;cur;cur=parentsById.get(cur))if(cur===ancestor)return true;return false};
 function folderMenu(f){
-    const update=fn=>mutateDB(db=>fn(db.folders.find(x=>x.id===f.id),db));
+    const update=fn=>mutateDB(db=>{const x=db.folders.find(x=>x.id===f.id);return x?fn(x,db):false});
+    const moveTo=parent=>update((x,db)=>{assertFreeName(db,x.name,parent,x.id);x.parent=parent});
     const list=[labelRow(paths.get(f.id)),item('新建子分类',()=>newCategory(f.id),'folder-plus'),
-        item('重命名',async()=>{const name=await promptAsk('重命名文件夹',f.name,'完成');if(name)update(x=>{x.name=name})},'pen'),
+        item('重命名',async()=>{const name=await promptAsk('重命名文件夹',f.name,'完成');if(name)renameFolder(f.id,name)},'pen'),
         item(f.isPinned?'取消置顶':'置顶分类',()=>update(x=>{x.isPinned=!x.isPinned}),'thumbtack'),
-        item('移动分类',()=>picker('移到…',[{text:'顶层',action:()=>update(x=>x.parent=null)},...getDB().folders.filter(x=>x.id!=='root'&&x.id!==f.id).map(x=>({text:paths.get(x.id),action:()=>update(n=>n.parent=x.id)}))]),'folder-tree'),
+        item('移动分类',()=>picker('移到…',[{text:'顶层',action:()=>moveTo(null)},
+            // 自己和自己的下级不能当目的地（会首尾相接），原来照样列出来，点了才报错
+            ...getDB().folders.filter(x=>x.id!=='root'&&!isUnder(x.id,f.id)).map(x=>({text:paths.get(x.id),action:()=>moveTo(x.id)}))]),'folder-tree'),
         item('删除分类',async()=>{
             if(!await confirmAsk('删除分类「'+f.name+'」？','文档移至默认文件夹，子分类保留。','删除',true))return;
             await update((x,db)=>{
@@ -133,8 +151,7 @@ function filterTest(){
     if(fav&&!f.favorite || days&&f.modified<cutoff)return false;
     if(size&&(f.bytes<102400?'s':f.bytes<1048576?'m':'l')!==size)return false;
     if(view==='recent'&&!usage.has(f.id)||view==='fav'&&!f.favorite||view==='pin'&&!f.isPinned||view==='root'&&f.folderId!=='root')return false;
-    const under=id=>{for(let cur=f.folderId;cur;cur=parentsById.get(cur))if(cur===id)return true;return false};
-    return (!category||under(category))&&(!view.startsWith('folder:')||under(view.slice(7)));
+    return (!category||isUnder(f.folderId,category))&&(!view.startsWith('folder:')||isUnder(f.folderId,view.slice(7)));
     };
 }
 function drawHome(){
@@ -229,7 +246,9 @@ function showMatches(rows,target){
         desc.textContent=hit.snippet||f.summary||'空白文档';
         meta.textContent=fmtTime(f.modified||f.timestamp)+' · '+sizeText(f.bytes)+' · '+(hit.section?hit.section+' · ':'')+paths.get(f.folderId)+(f.tags?.length?' · '+f.tags.join(' / '):'');
         info.append(title,desc,meta);b.title=[f.title,meta.textContent].join('\n');
-        b.append(icon(batchMode?(chosen.has(f.id)?'check-circle':'circle'):'file-lines'),info);
+        const mark=icon(batchMode?(chosen.has(f.id)?'check-circle':'circle'):'file-lines');
+        if(batchMode){if(!chosen.has(f.id))mark.className='far fa-circle';b.setAttribute('aria-pressed',chosen.has(f.id))}   // 没选中的是空心圈
+        b.append(mark,info);
         const more=button('•••',()=>showFileMenu(f.id));more.setAttribute('aria-label',f.title+' 的操作');
         row.append(b,more);
         row.oncontextmenu=e=>{e.preventDefault();showFileMenu(f.id)};
@@ -283,7 +302,7 @@ el('lib-more').onclick=()=>showActionMenu([
     item('回收站',()=>recovery('trash'),'trash-arrow-up'),
     item('备份与恢复',()=>el('menu-backup').click(),'box-archive'),
     item('重建搜索索引',async()=>{
-        const tx=library.transaction('index','readwrite');tx.objectStore('index').clear();await complete(tx);
+        await connected(db=>{const tx=db.transaction('index','readwrite');tx.objectStore('index').clear();return complete(tx)});
         worker?.terminate();worker=null;refreshLibrary();notify('已开始重建');
     },'rotate')
 ]);
@@ -306,31 +325,47 @@ document.addEventListener('keydown',async e=>{
         e.preventDefault();if(!await confirmLeaveEdit())return;
         closeDrawer();closeActionMenu();await switchState('home');vHome.scrollTop=0;queryInput.focus();queryInput.select();
     }
-    if(e.key.toLowerCase()==='f'&&currentState==='read'){e.preventDefault();findInside('');el('find-text').focus()}
+    if(e.key.toLowerCase()==='f'&&currentState==='read'){e.preventDefault();openFind()}
 });
 const findBox=document.createElement('div');
 findBox.className='find-box hidden';
 findBox.innerHTML='<input type="search" id="find-text" aria-label="文内查找" placeholder="文内查找"><span id="match-count"></span>';
 document.body.append(findBox);
-let found=[],atHit=0;
+for(const n of findBox.querySelectorAll('[id]'))fixed.set(n.id,n);
+let found=[],atHit=0,findSeq=0;
 function closeFind(){
-    findBox.classList.add('hidden');found=[];CSS.highlights?.delete('find-hit');
+    findSeq++;findBox.classList.add('hidden');found=[];CSS.highlights?.delete('find-hit');
     readerContent.querySelectorAll('.hit-active').forEach(e=>e.classList.remove('hit-active'));
 }
-function showHit(step=0){
-    const old=found[atHit];old?.node?.classList.remove('hit-active');
+function showHit(step=0,scroll=true){
+    found[atHit]?.node.classList.remove('hit-active');
     if(found.length)atHit=(atHit+step+found.length)%found.length;
     el('match-count').textContent=(found.length?atHit+1:0)+'/'+found.length;
-    const match=found[atHit];if(!match)return;
-    if(match.range&&window.Highlight&&CSS.highlights)CSS.highlights.set('find-hit',new Highlight(match.range));
-    else match.node.classList.add('hit-active');
-    const r=match.range?.getBoundingClientRect()||match.node.getBoundingClientRect();
+    const match=found[atHit];if(!match)return CSS.highlights?.delete('find-hit');
+    // 命中在收起的折叠块里：先展开，不然数得到、看不见
+    for(let d=match.node.closest('details');d;d=d.parentElement.closest('details'))if(!d.open&&!d.querySelector(':scope>summary')?.contains(match.node))d.open=true;
+    let range;
+    if(match.from){
+        range=new Range();range.setStart(...match.from);range.setEnd(...match.to);
+        if(window.Highlight&&CSS.highlights)CSS.highlights.set('find-hit',new Highlight(range));else match.node.classList.add('hit-active');
+    }else match.node.classList.add('hit-active');
+    if(!scroll)return;
+    const where=()=>(range||match.node).getBoundingClientRect(),r=where();
     setReadScrollTop(vRead,vRead.scrollTop+r.top-vRead.getBoundingClientRect().top-vRead.clientHeight*.36);
+    // 文档开头几行滚不下去，会正好被查找框盖住：这时把查找框挪到底部
+    findBox.classList.remove('low');
+    const hit=where(),box=findBox.getBoundingClientRect();
+    findBox.classList.toggle('low',hit.top<box.bottom&&hit.bottom>box.top&&hit.left<box.right&&hit.right>box.left);
 }
 // NFKC and lowercasing can expand a single visible character (or
 // combine several). DOM Range offsets always refer to the original text.
 function matchOffsets(text,lower){
     if(text===lower||!/[^\u0000-\u007F]/.test(text))return null;
+    // 绝大多数文字折叠后一个字还是一个字，逐字核对一遍就行，不用动用分词器
+    if(text.length===lower.length){
+        let i=0;while(i<text.length&&(text[i]===lower[i]||foldText(text[i])===lower[i]))i++;
+        if(i===text.length)return null;
+    }
     if(!Intl.Segmenter)return null;
     const starts=[],ends=[];
     let i=0;
@@ -340,38 +375,79 @@ function matchOffsets(text,lower){
     }
     return i===lower.length?{starts,ends}:null;
 }
-async function findInside(term){
-    closeFind();findBox.classList.remove('hidden');el('find-text').placeholder=sourceSession?'查找当前页':'文内查找';el('find-text').value=term;atHit=0;
+const FIND_BLOCK=/^(?:P|LI|H[1-6]|PRE|T[DH]|D[TDL]|DIV|DETAILS|SUMMARY|BLOCKQUOTE|SECTION|ARTICLE|FIGURE|FIGCAPTION|CAPTION|CENTER|UL|OL|TABLE|TEXT|FOREIGNOBJECT)$/i;
+const FIND_SKIP='.copy-code-btn,.line-numbers-rows,.kb-block-mark,style,script';
+// 正文从头到尾只走一遍，按最近的块分组，组内的文字拼起来找。
+// 原来是「每种块查一遍、每个命中从头翻一遍片段表」：1 MB 的代码查一个字母卡 54 秒；
+// 直接写在 <div>、<summary> 里的文字、图里的文字根本不在查找范围；列表项里套段落的会数两遍。
+async function findInside(term,{keep=false}={}){
+    const at=keep?atHit:0;
+    closeFind();findBox.classList.remove('hidden');el('find-text').placeholder=sourceSession?'查找当前页':'文内查找';atHit=0;
+    if(el('find-text').value!==term)el('find-text').value=term;
     if(!term){showHit();return}
-    const needle=foldText(term);
-    for(const block of readerContent.querySelectorAll('p,li,h1,h2,h3,h4,h5,h6,pre,td,th,.math-display,.katex-display,.source-page')){
-        if(block.matches('li')&&block.firstElementChild?.matches('p'))continue;
-        const it=document.createTreeWalker(block,NodeFilter.SHOW_TEXT),parts=[];
-        let n,s='';
-        while((n=it.nextNode())){
-            if(n.parentElement.closest('.copy-code-btn,.line-numbers-rows')||block.matches('li')&&n.parentElement.closest('li')!==block)continue;
-            parts.push([s.length,n]);s+=n.data;
+    const needle=foldText(term),seq=findSeq,hits=[];
+    let block=null,parts=[],s='';
+    const flush=()=>{
+        const text=s,list=parts,node=block;s='';parts=[];
+        if(!node||text.length===0)return;
+        const whole=foldText(text);
+        if(!whole.includes(needle))return;
+        const add=(base,line,lower)=>{
+            const map=matchOffsets(line,lower);
+            for(let start=0,pos;(pos=lower.indexOf(needle,start))!==-1;start=pos+needle.length){
+                const left=base+(map?map.starts[pos]:pos),right=base+(map?map.ends[pos+needle.length-1]:pos+needle.length);
+                while(first+1<list.length&&list[first+1][0]<=left)first++;
+                let last=first;while(last+1<list.length&&list[last+1][0]<right)last++;
+                const [p,a]=list[first],[q,b]=list[last];
+                hits.push({node,from:[a,Math.min(a.length,left-p)],to:[b,Math.min(b.length,right-q)]});
+            }
+        };
+        let first=0;
+        // 长文字按行查：对照表只给有命中的那一行建
+        if(text.length>4096&&text.includes('\n')&&!needle.includes('\n')){
+            for(let p=0;p<text.length;){
+                let end=text.indexOf('\n',p);if(end<0)end=text.length;
+                const line=text.slice(p,end),lower=foldText(line);
+                if(lower.includes(needle))add(p,line,lower);
+                p=end+1;
+            }
+        }else add(0,text,whole);
+    };
+    const it=document.createTreeWalker(readerContent,NodeFilter.SHOW_TEXT|NodeFilter.SHOW_ELEMENT,n=>n.nodeType===1&&n.matches(FIND_SKIP)?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT);
+    let slice=performance.now(),count=0,parent=null,home=null;
+    for(let n;(n=it.nextNode());){
+        if(n.nodeType===1)continue;
+        if(n.parentNode!==parent){
+            parent=n.parentNode;home=parent;
+            while(home!==readerContent&&!FIND_BLOCK.test(home.tagName))home=home.parentNode;
         }
-        let start=0,pos,lower=foldText(s),map;
-        while((pos=lower.indexOf(needle,start))!==-1){
-            if(map===undefined)map=matchOffsets(s,lower);
-            const left=map?map.starts[pos]:pos,right=map?map.ends[pos+needle.length-1]:pos+needle.length;
-            const a=parts.findLast(x=>x[0]<=left),b=parts.findLast(x=>x[0]<right);
-            if(!a||!b)break;
-            const range=new Range();
-            range.setStart(a[1],Math.min(a[1].length,left-a[0]));
-            range.setEnd(b[1],Math.min(b[1].length,right-b[0]));
-            found.push({node:block,range});start=pos+needle.length;
+        if(home!==block){flush();block=home}
+        if(home===readerContent&&!n.data.trim())continue;
+        parts.push([s.length,n]);s+=n.data;
+        // 大文档分段查，打字、滚动不会被一次查找堵住
+        if((++count&1023)===0&&performance.now()-slice>40){
+            await yieldToBrowser();if(seq!==findSeq)return;slice=performance.now();
         }
     }
-    if(!found.length)for(const m of readerContent.querySelectorAll('[data-equation]'))if(foldText(m.dataset.equation).includes(needle))found.push({node:m});
-    if(!found.length&&sourceSession&&packed(readerContent.textContent).includes(needle))found.push({node:readerContent.querySelector('pre')});
-    showHit();
+    flush();
+    if(seq!==findSeq)return;
+    if(!hits.length)for(const m of readerContent.querySelectorAll('[data-equation]'))if(foldText(m.dataset.equation).includes(needle))hits.push({node:m});
+    if(!hits.length&&sourceSession&&packed(readerContent.textContent).includes(needle))hits.push({node:readerContent.querySelector('pre')});
+    found=hits;atHit=Math.min(at,Math.max(0,hits.length-1));
+    showHit(0,!keep);
+}
+// 正文换过了（分块排完、别的页面改了内容）：原来的命中位置指着旧内容，重新数一遍，停在原来那一处，不挪动页面
+function refreshFind(){
+    if(!findBox.classList.contains('hidden')&&el('find-text').value)return findInside(el('find-text').value,{keep:true});
 }
 findBox.append(button('↑',()=>showHit(-1)),button('↓',()=>showHit(1)),button('×',closeFind));
+['上一处','下一处','关闭查找'].forEach((t,i)=>{const b=findBox.querySelectorAll('button')[i];b.title=t;b.setAttribute('aria-label',t)});
 el('find-text').oninput=e=>findInside(e.target.value);
-el('find-text').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)showHit(e.shiftKey?-1:1);if(e.key==='Escape')closeFind()};
-const findBtn=button('',()=>{findInside('');el('find-text').focus()},'icon-btn hidden');findBtn.append(icon('magnifying-glass'));findBtn.title='文内查找';
+el('find-text').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)showHit(e.shiftKey?-1:1)};
+findBox.onkeydown=e=>{if(e.key==='Escape'&&!e.isComposing){e.preventDefault();closeFind()}};
+// 已经开着就保留查找词、全选，接着打字就替换掉（浏览器、VS Code 都是这样）
+const openFind=()=>{if(findBox.classList.contains('hidden'))findInside('');el('find-text').focus();el('find-text').select()};
+const findBtn=button('',openFind,'icon-btn hidden');findBtn.append(icon('magnifying-glass'));findBtn.title='文内查找';
 headerUI.btnReadEdit.before(findBtn);
 function readingControls(state){
     findBtn.classList.toggle('hidden',state!=='read'||isMobileWidth());

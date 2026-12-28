@@ -23,7 +23,7 @@
 #filter-fields select{max-width:100%;color:var(--text-main);font-size:16px}
 #filter-fields{margin-bottom:14px}
 #home-continue:not(:empty){margin:12px 0 20px}
-.library .continue-btn{width:100%;max-width:none;background:var(--wash);border:1px solid color-mix(in srgb,var(--accent) 18%,transparent);display:flex;align-items:center;text-align:left;gap:16px;padding:14px 18px;margin:0;border-radius:14px}
+.library .continue-btn{flex-direction:row;width:100%;max-width:none;background:var(--wash);border:1px solid color-mix(in srgb,var(--accent) 18%,transparent);display:flex;align-items:center;text-align:left;gap:16px;padding:14px 18px;margin:0;border-radius:14px}
 .continue-btn .cl{white-space:nowrap;font-weight:600;font-size:14px}
 .continue-btn .ct{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;color:var(--text-main);font-size:15px}
 .library-grid{display:grid;grid-template-columns:minmax(200px,24%) minmax(0,1fr);gap:20px;align-items:start}
@@ -69,6 +69,8 @@
 .dlg-body{overflow:auto}
 .dlg-btns{flex:none}
 .find-box,.task-box{position:fixed;z-index:225;top:calc(var(--header-height) + env(safe-area-inset-top) + 8px);right:12px;background:var(--bg-surface);box-shadow:0 3px 24px #0002;border:1px solid var(--border-color);border-radius:14px;padding:4px 6px 4px 12px;gap:2px;max-width:calc(100% - 24px)}
+.find-box.low{top:auto;bottom:calc(12px + env(safe-area-inset-bottom) + var(--keyboard,0px))}
+.find-box:not(.hidden,.low)~.task-box{top:calc(var(--header-height) + env(safe-area-inset-top) + 68px)}
 .find-box button{min-width:40px;font-size:18px;padding:0 5px}
 #match-count{font-size:12px;color:var(--text-secondary)}
 ::highlight(find-hit){background:#ffe16b;color:#201803}
@@ -78,6 +80,7 @@
 #draft-status.failed{color:var(--apple-red)}
 .source-page{white-space:pre-wrap!important;overflow-wrap:anywhere;word-break:break-word}
 #source-tools{flex-wrap:wrap;gap:4px;font-size:13px;background:var(--bg-surface);position:sticky;top:0;z-index:5;padding:6px;border-bottom:1px solid var(--border-color)}
+#draft-bar-slot:has(#source-tools){margin-top:-30px}
 #source-tools select{min-width:0;max-width:30%;font-size:16px}
 #source-tools input{width:100%}
 #source-tools button{padding:0 6px}
@@ -93,7 +96,7 @@
  .tree-row button:first-child{padding-left:6px}.library .quiet{padding:0 6px}
  .query-row{margin:12px 0}.query-row label{padding:0 12px;gap:7px}
  .library-top button{font-size:14px;padding:0 9px}.library-top .lib-actions{gap:5px}
- .lib-row{left:5px;right:4px}.lib-doc>i{display:none}.lib-doc>.fa-check-circle{display:block}
+ .lib-row{left:5px;right:4px}.lib-doc>i{display:none}.lib-doc>.fa-check-circle,.lib-doc>.fa-circle{display:block}
  .lib-doc span{font-size:13px}.shelf-head{gap:6px;padding:5px 4px 5px 12px}.shelf-head h2{font-size:16px}#batch{padding:0 8px}
  .library .continue-btn{flex-wrap:wrap;gap:4px;padding:10px 14px}
  .library .continue-btn .ct{width:100%}
@@ -107,3 +110,20 @@
 
 .library #open-doc{background:#218838}
 .library .primary.btn-upload-lg{display:flex;align-items:center;gap:4px}
+
+/* 继续阅读和「还没保存的新文档」两张卡叠放时留出间距 */
+.library .continue-btn+.continue-btn{margin-top:8px}
+#update-row{margin:12px 0}
+
+/* 打印 / 存为 PDF：原来只印得出当前这一屏（正文在一个固定高度、自己滚动的容器里），深色主题还是白纸浅字 */
+@media print{
+ :root,body[data-theme]{--bg-base:#fff;--bg-surface:#fff;--text-main:#000;--text-secondary:#555;--border-color:#d0d7de;--apple-blue:#0969da;color-scheme:light}
+ html,body,.app-container,.view-layer,.view-read,.markdown-container,.preview-pane,.app-container>*{position:static!important;display:block!important;height:auto!important;max-height:none!important;overflow:visible!important;background:#fff!important}
+ body>*:not(.app-container),.hidden,.toc-sidebar,.edit-pane,.edit-tabs,.edit-bar,#draft-bar-slot,.copy-code-btn,.kb-block-mark,.view-home{display:none!important}
+ .view-read,.preview-pane,.markdown-container{padding:0!important;margin:0!important;max-width:none!important}
+ #reader-content,#editor-preview{contain:none}
+ .markdown-body pre,.markdown-body pre code{white-space:pre-wrap!important;overflow-wrap:anywhere;overflow:visible}
+ .markdown-body table{overflow:visible}
+ .markdown-body :is(h1,h2,h3,h4,h5,h6){break-after:avoid}
+ .markdown-body :is(img,svg,tr,.katex-display,blockquote){break-inside:avoid}
+}

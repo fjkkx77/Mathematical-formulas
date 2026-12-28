@@ -7,7 +7,7 @@ const backupMenu=()=>{
         item('恢复替换前的文档库',async()=>{
             const snap=await readOne('system','snapshot');
             if(!snap)return notify('暂无替换前的副本');
-            await restoreData(snap,true);
+            if(snap.mdrb)await restoreFromFile(snap.mdrb);else await restoreData(snap,true);
         },'clock-rotate-left'),
         ...(lsGet(DB_KEY)?[item('下载旧版原始文档库',()=>downloadText('旧版文档库.json',lsGet(DB_KEY),'application/json'),'download')]:[]),
         item('为什么要备份',()=>showAlert('为什么要备份','文档只保存在此浏览器。清除网站数据、更换设备或系统回收空间时，文档、草稿和历史都可能丢失。请定期把备份下载到其他位置。'),'circle-info')
@@ -20,29 +20,35 @@ async function snapshot(ids){
     const chosen=ids?files.filter(f=>ids.has(f.id)):files;
     const full=[];
     for(let i=0;i<chosen.length;i+=500){
-        const tx=library.transaction('body');
-        full.push(...await Promise.all(chosen.slice(i,i+500).map(async m=>{
-            const content=await req(tx.objectStore('body').get(m.id));
-            if(content==null)throw Error('正文缺失，已停止备份');
-            return {...m,content};
-        })));
+        full.push(...await connected(db=>{
+            const body=db.transaction('body').objectStore('body');
+            return Promise.all(chosen.slice(i,i+500).map(async m=>{
+                const content=await req(body.get(m.id));
+                if(content==null)throw Error('「'+m.title+'」的正文缺失，已停止备份。请先删除这一篇，或从旧备份恢复它。');
+                return {...m,content};
+            }));
+        }));
     }
     const bundles=new Set(chosen.map(f=>f.bundle).filter(Boolean));
     const assets=(await readAll('assets')).filter(a=>bundles.has(a.bundle));
     if(await readOne('system','revision')!==version)throw Error(changedElsewhere);
     return {files:full,folders,assets};
 }
+const textBytes=files=>files.reduce((n,f)=>n+(f.bytes||0),0), PACK_BYTES=16000000;
+function packLibrary(db){
+    const parts=[];
+    const pack=(entry,field)=>{
+        const blob=new Blob([entry[field]]);parts.push(blob);
+        return {...entry,[field]:undefined,size:blob.size,stream:entry[field] instanceof Blob,type:entry[field]?.type||''};
+    };
+    const meta=new Blob([JSON.stringify({folders:db.folders,files:db.files.map(f=>pack(f,'content')),assets:db.assets.map(a=>pack(a,'file'))})]);
+    return new Blob([MAGIC,String(meta.size).padStart(12,'0'),meta,...parts],{type:'application/octet-stream'});
+}
 async function exportAll(ids){
     try{
         const db=await snapshot(ids), base='markdown-reader-备份-'+dateStamp();
-        if(db.assets.length||db.files.some(f=>f.content instanceof Blob)||db.files.reduce((n,f)=>n+f.bytes,0)>16000000){
-            const parts=[];
-            const pack=(entry,field)=>{
-                const blob=new Blob([entry[field]]);parts.push(blob);
-                return {...entry,[field]:undefined,size:blob.size,stream:entry[field] instanceof Blob,type:entry[field]?.type||''};
-            };
-            const meta=new Blob([JSON.stringify({folders:db.folders,files:db.files.map(f=>pack(f,'content')),assets:db.assets.map(a=>pack(a,'file'))})]);
-            downloadText(base+'.mdrb',new Blob([MAGIC,String(meta.size).padStart(12,'0'),meta,...parts]),'application/octet-stream');
+        if(db.assets.length||db.files.some(f=>f.content instanceof Blob)||textBytes(db.files)>PACK_BYTES){
+            downloadText(base+'.mdrb',packLibrary(db),'application/octet-stream');
         }else downloadText(base+'.json',JSON.stringify({app:'markdown-reader',format:2,exportedAt:new Date().toISOString(),db}),'application/json');
         if(!ids)lsSet('mdr-last-export',String(Date.now()));
         notify('已生成 '+db.files.length+' 篇文档的备份');
@@ -76,6 +82,20 @@ async function restoreFromFile(file) {
         await restoreData(data,true);
     }catch(e){showAlert('不是有效的备份文件',e.message)}
 }
+// 两份备份里的分类各自都是对的，合起来却可能首尾相接：这边把甲移进乙，那边把乙移进甲。
+// 原来整次合并就此作废，而且永远合不成。断开成环的那一环（移到顶层），分类和文档一个不少。
+function repairTree(folders){
+    const nodes=new Map(folders.map(f=>[f.id,f]));
+    for(const f of folders){
+        const seen=new Set([f.id]);
+        for(let n=f;n.parent;){
+            const up=nodes.get(n.parent);
+            if(!up||seen.has(up.id)||seen.size>=32){n.parent=null;break}
+            seen.add(up.id);n=up;
+        }
+    }
+    return folders;
+}
 async function restoreData(data,packed=false) {
     try{
         const blobs=new Map();
@@ -98,13 +118,17 @@ async function restoreData(data,packed=false) {
         if(!mode||!['merge','replace'].includes(mode))return;
         const replace=mode==='replace';
         if(replace&&!await confirmAsk('确定替换全部？','当前 '+byId.size+' 篇文档会保留在最近一次替换前的副本里。','替换',true))return;
-        const old=replace?await snapshot():null;
+        let old=replace?await snapshot():null;
+        // IndexedDB 单条记录上限约 127 MB（Chromium），整库塞成一条对象，库一大「替换全部」就必然失败。
+        // 大库改存成备份文件同一种格式的 Blob：Blob 走文件通道，不受这个上限管。
+        if(old&&textBytes(old.files)>PACK_BYTES&&await canStoreFile())
+            old={mdrb:packLibrary(old),count:old.files.length,bundles:[...new Set(old.assets.map(a=>a.bundle))]};
         const ok=await mutateDB(db=>{
             if(replace){db.folders=folders;db.files=files}
             else{
                 const groups=new Map(db.folders.map(f=>[f.id,f]));
                 for(const f of folders)if(!groups.has(f.id)||f.modified>(groups.get(f.id).modified||0))groups.set(f.id,f);
-                db.folders=[...groups.values()];
+                db.folders=repairTree([...groups.values()]);
                 const map=new Map(db.files.map(d=>[d.id,d]));
                 for(const f of files){
                     const prev=map.get(f.id);
@@ -139,36 +163,105 @@ async function restoreData(data,packed=false) {
         else await switchState('home');
     }catch(e){showAlert('无法恢复',e.message)}
 }
+// 彻底删除回收站里的记录，连同它的历史版本、阅读位置和没人再用的随文图片。
+// 原来只删回收站这一条，历史里的每一份全文都留在库里，界面上再也够不着，也永远删不掉。
+// sweep：清空回收站时顺带清掉以前留下的这种孤儿。
+async function purge(keys,sweep=false){
+    const gone=await connected(db=>{
+        const tx=db.transaction(['docs','trash','history','usage'],'readwrite'),done=complete(tx);
+        const trash=tx.objectStore('trash'),history=tx.objectStore('history');
+        const live=new Set(),ids=new Set(sweep?[]:keys.map(k=>k[0]));
+        for(const k of keys)trash.delete(k);
+        tx.objectStore('docs').getAllKeys().onsuccess=e=>{for(const k of e.target.result)live.add(k)};
+        trash.getAllKeys().onsuccess=e=>{for(const k of e.target.result)live.add(k[0])};
+        history.getAllKeys().onsuccess=e=>{
+            if(sweep){for(const k of keys)ids.add(k[0]);for(const k of e.target.result)ids.add(k[0])}
+            for(const id of [...ids])if(live.has(id))ids.delete(id);else{history.delete(draftRange(id));tx.objectStore('usage').delete(id)}
+        };
+        return done.then(()=>ids);
+    });
+    removeReadPos(...gone);
+    for(const id of gone){usage.delete(id);lsRemove('mdr-source:'+id)}
+    await dropUnusedAssets();
+}
+// 随文图片按「一次导入」成组存放。只有文档、回收站、历史、未完成的导入、替换前的副本都不再提到的组才能删。
+async function dropUnusedAssets(){
+    const groups=new Set((await connected(db=>req(db.transaction('assets').objectStore('assets').getAllKeys()))).map(k=>k[0]));
+    const spare=ids=>{for(const id of ids)groups.delete(id);return groups.size};
+    if(!groups.size)return;
+    if(!spare(await connected(db=>req(db.transaction('jobs').objectStore('jobs').getAllKeys()))))return;
+    await syncDB();
+    if(!spare(getDB().files.map(f=>f.bundle)))return;
+    for(const store of ['trash','history']){
+        await scan(store,f=>spare([f.bundle])>0);
+        if(!groups.size)return;
+    }
+    const snap=await readOne('system','snapshot');
+    if(snap&&!spare(snap.bundles||(snap.files||[]).map(f=>f.bundle)))return;
+    await connected(db=>{
+        const tx=db.transaction('assets','readwrite');
+        for(const id of groups)tx.objectStore('assets').delete(draftRange(id));
+        return complete(tx);
+    });
+}
 async function recovery(store,id){
     if(!library)return;
-    const t=library.transaction(store).objectStore(store),range=id?draftRange(id):undefined;
-    const [keys,docs]=await Promise.all([req(t.getAllKeys(range)),req(t.getAll(range))]);
-    const entries=docs.map((f,i)=>({f,key:keys[i]})).sort((x,y)=>y.f.at-x.f.at);
-    picker(({drafts:'草稿箱',trash:'回收站',history:'历史版本'})[store],entries.map(({f,key})=>({
-        text:fmtTime(f.at)+' · '+f.title,ic:'file',action:async()=>{
-            const selected=await ask({title:f.title,message:typeof f.content==='string'?f.content.slice(0,160):sizeText(f.bytes),buttons:[
+    // 只留目录在内存里，正文点开哪条再读哪条
+    const entries=[];let total=0;
+    await scan(store,(f,key)=>{
+        const size=f.bytes??(typeof f.content==='string'?f.content.length:f.content?.size||0);
+        total+=size;entries.push({key,title:f.title||'未命名文档',at:f.at});
+    },id?draftRange(id):undefined);
+    entries.sort((x,y)=>y.at-x.at);
+    const rows=entries.map(({key,title,at})=>({
+        text:fmtTime(at)+' · '+title,ic:'file',action:async()=>{
+            const f=await readOne(store,key);
+            if(!f)return notify('这条记录已经不在了');
+            const selected=await ask({title,message:typeof f.content==='string'?f.content.slice(0,160):sizeText(f.bytes),buttons:[
                 {text:'恢复为独立文档',value:'copy',bold:true},{text:'下载',value:'download'},
                 {text:'永久删除',value:'remove',style:'destructive'},{text:'取消',style:'cancel'}]});
             if(selected==='download')return downloadDoc(f);
-            if(selected==='remove'&&await confirmAsk('永久删除这条记录？','删除后不可恢复。','删除',true))return writeOne(store,key);
+            if(selected==='remove'&&await confirmAsk('永久删除这条记录？',store==='trash'?'它的历史版本也会一起删除，不可恢复。':'删除后不可恢复。','删除',true))
+                return store==='trash'?purge([key]):writeOne(store,key);
             if(selected!=='copy'||!await confirmLeaveEdit())return;
-            const {id,content,title,at,owner,rev,fresh,...info}=f;
+            const {id,content,title:name,at:when,owner,rev,fresh,base,...info}=f;
             info.folderId=paths.has(info.folderId)?info.folderId:'root';info.timestamp=Date.now();
+            // 从回收站恢复要认回原来的编号，历史版本才接得上；编号已被占用时 createFile 会另给一个
+            if(store==='trash')info.id=id;
             const doc=await createFile(uniqueTitle(title,getDB()),content,SAVE_FAIL_EDIT,info);
-            if(doc){if(store==='trash')await writeOne(store,key);await openDoc(doc.id,{skipConfirm:true})}
+            if(doc){if(store!=='history')await writeOne(store,key);await openDoc(doc.id,{skipConfirm:true})}
         }
-    })));
+    }));
+    if(store==='trash'&&rows.length)rows.unshift({text:'清空回收站（'+rows.length+' 篇 · '+sizeText(total)+'）',ic:'trash-alt',danger:true,action:async()=>{
+        if(!await confirmAsk('清空回收站？','这 '+entries.length+' 篇文档和它们的历史版本会永久删除，不可恢复。','清空',true))return;
+        try{await purge(entries.map(x=>x.key),true);notify('回收站已清空');refreshLibrary([])}catch(e){showAlert('没有清空',e.message)}
+    }});
+    picker(({drafts:'草稿箱',trash:'回收站',history:'历史版本'})[store],rows);
 }
-async function onExternalDBChange(){
-    if(!library)return;
-    const before=revision;
+// 别的页面改了库。它连着改 30 次就来 30 次通知（广播和 storage 事件还各来一份），原来每次都把整库目录重读一遍；
+// 现在正在同步时只记一笔，忙完再补一次。藏在后台的页面不跟，切回来时 visibilitychange 会补。
+let syncing=null,syncAgain=false,paintedRevision=-1,checkedRevision=-1;
+function onExternalDBChange(){
+    if(!library||document.hidden)return;
+    if(syncing){syncAgain=true;return syncing}
+    return syncing=(async()=>{
+        try{do{syncAgain=false;await followOutside()}while(syncAgain)}
+        catch(e){console.error('同步其他页面的修改失败',e.message)}
+        finally{syncing=null}
+    })();
+}
+async function followOutside(){
     await syncDB();
-    if(revision===before)return;
-    refreshLibrary();if(!folderDragging)renderDrawer();
-    if(currentState==='home'){renderHomeContinue();return}
+    if(paintedRevision!==revision||outside.size){
+        const ids=[...outside];outside.clear();paintedRevision=revision;
+        refreshLibrary(ids);if(!folderDragging)renderDrawer();
+        if(currentState==='home')renderHomeContinue();
+    }
+    if(checkedRevision===revision)return;
+    checkedRevision=revision;
     const cur=currentFile;
-    if(!cur||cur.fresh||cur.temporary)return;
-    const f=await readDoc(cur.id);
+    if(currentState==='home'||!cur||cur.fresh||cur.temporary)return;
+    const f=await loadDoc(cur.id);
     if(currentFile!==cur)return;
     if(!f){notify('这篇文档已在另一个页面被删除');return}
     if(currentState==='edit'){
@@ -178,7 +271,7 @@ async function onExternalDBChange(){
     if(f.rev!==cur.rev){
         if(typeof f.content!=='string'||typeof cur.content!=='string')return switchState('read');
         if(await renderMarkdown(f.content,readerContent,{inPlace:{pane:vRead}})){
-            generateTOC();updateTocActive();renderDraftBar();notify('已同步另一个页面的修改');
+            generateTOC();updateTocActive();renderDraftBar();refreshFind();notify('已同步另一个页面的修改');
         }
     }
 }

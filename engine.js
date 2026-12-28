@@ -25,7 +25,7 @@
         const SLICE_MS = 32, BATCH_MS = 10, MAX_BATCH_MS = 55;
         let MIN_BATCH_CHARS = 16 * 1024;
         const MAX_FLUSH_CHARS = 64 * 1024;   // 一次最多挂这么多。加了等帧之后 64K 比 128K 总时长和最长任务都好（2026-11-02 实测）
-        const APP_BUILD = '2026-12-22a';   // 改 index.html 上线时手动改，真机靠它认版本
+        const APP_BUILD = '2026-12-28b';   // 改 index.html 上线时手动改，真机靠它认版本
         const MIN_CHUNKED_CHARS = 32 * 1024;
         let blockLexMarked = null;
         // 「探针」：一个永远不匹配的块级扩展。marked 每认一个块之前都先问一遍块级扩展（会把剩下的原文和正在填的 token 数组传进来），
@@ -34,20 +34,22 @@
         // 不能拿 token 的 raw 拼回原文来找边界：marked 15 不把链接定义放进 token 列表，被截断的段落续行合并时 raw 还会多插一个换行。
         // 链接定义数不能每块现数 Object.keys(links)：块数 × 定义数，平方级（审查实测 5000 个定义的文档切分卡 2.9 秒）。
         // 改成下面 def 分词器每认出一个定义就记一笔（probeDefs），探针只读它的长度。
-        let probeTop = null, probeLog = null, probeDefs = null;
+        let probeTop = null, probeLog = [], probeDefs = [];
         const chunkProbeExtension = {
             name: 'chunkProbe',
             level: 'block',
             tokenizer(src, tokens) {
-                if (tokens === probeTop) probeLog.push(src.length, tokens.length, probeDefs.length);
+                if (tokens === probeTop || markBlocks && tokens === this.lexer.tokens) probeLog.push(src.length, tokens.length, probeDefs.length);
                 return undefined;
             }
         };
+        // 正式渲染编辑预览时也要知道每一块在原文里的确切位置（annotateBlocks）。只有 markBlocks 开着才记
+        if (window.parserReady) marked.use({ extensions: [chunkProbeExtension] });
         // 只给切分用的那个实例：照原样认链接定义（直接调 marked 自带的实现），认出一个就记下它的名字和原文
         const chunkDefTokenizer = {
             def(src) {
                 const t = marked.Tokenizer.prototype.def.call(this, src);
-                if (t && probeDefs) probeDefs.push(t);
+                if (t) probeDefs.push(t);
                 return t;
             }
         };
@@ -55,26 +57,58 @@
         const normLabel = s => s.toLowerCase().replace(/\s+/g, ' ');
         // 返回 { pieces, head }：pieces 按顺序拼起来就是原文，相邻两片之间都是能切开分别解析的地方；
         // head 是每批开头要补上的链接定义（没有就是空串）。不切时返回 null。
-        function splitForChunkedRender(body) {
-            if (!complexDocument(body)) return null;
+        // 只切块的那一次分词。预览切分和编辑页目录要的是同一份东西，留着最近一次的结果，同一篇内容不分两遍
+        let blockLexed = null;
+        function blockLex(src) {
+            if (blockLexed && blockLexed.src === src) return blockLexed;
+            // 用单独的实例，只带会影响「块怎么切」的公式扩展（没有自己的状态）和探针。
+            // 不能用全局 marked 的分词：脚注扩展把状态存在自己身上，只有完整的 marked.parse 才复位（见 sourceHeadings 的说明）。
+            // 探针放最后：marked 把后注册的块级扩展排在前面先问，探针得排第一个才每块都问得到。
+            blockLexMarked = blockLexMarked || new marked.Marked({ gfm: true, breaks: true }, { extensions: [mathBlockExtension, mathExtension, chunkProbeExtension], tokenizer: chunkDefTokenizer });
+            const lexer = new marked.Lexer(blockLexMarked.defaults), top = [];
+            probeTop = top; probeLog = []; probeDefs = [];
+            try {
+                lexer.blockTokens(src, top);   // 只切块：不跑行内分词，也不产出 HTML
+                probeLog.push(0, top.length, probeDefs.length);
+                return blockLexed = { src, lexer, top, log: probeLog, defTokens: probeDefs };
+            } finally { probeTop = null; probeLog = []; probeDefs = []; }
+        }
+        // 没有空行的长文（日志、小说 txt）整个是一个段落，marked 处理段落的代价跟长度平方成正比：400 KB 卡 2.6 秒，
+        // 几 MB 就像死机。超过 64K 字的段落在行首切成 16K 左右一截，各自解析，显示时截与截之间不留段距。
+        // 下一行必须是「单独开头也仍然是普通文字」的（字母、数字、汉字、方括号开头，且不像列表、链接定义），
+        // 尽量切在反引号、$、** 都成对的地方，免得把一个跨行的代码或公式切成两半。
+        const LONG_PARAGRAPH = 65536;
+        const PLAIN_LINE = /(?!\d{1,9}[.)](?:\s|$)|\[[^\]\n]*\]:)[\p{L}\p{N}[]/uy;
+        const evenMarks = s => !((s.match(/[`$]/g) || []).length % 2 || (s.match(/\*\*|~~/g) || []).length % 2);
+        function splitLongParagraph(text) {
+            const out = [];
+            let from = 0;
+            while (text.length - from > LONG_PARAGRAPH / 2) {
+                let cut = -1;
+                for (let p = text.indexOf('\n', from + 16384); p !== -1 && p < text.length - 1; p = text.indexOf('\n', p + 1)) {
+                    PLAIN_LINE.lastIndex = p + 1;
+                    if (!PLAIN_LINE.test(text)) continue;
+                    if (cut < 0) cut = p + 1;
+                    if (evenMarks(text.slice(from, p + 1))) { cut = p + 1; break; }
+                    if (p - from > LONG_PARAGRAPH / 2) break;
+                }
+                if (cut < 0) break;
+                out.push(text.slice(from, cut)); from = cut;
+            }
+            out.push(text.slice(from));
+            return out;
+        }
+        // force：编辑预览不管多短都切（见 preview.js）；阅读页短文整篇一次渲染更快
+        function splitForChunkedRender(body, force = false) {
+            if (!force && !complexDocument(body)) return null;
             // 脚注定义：行首（前面可以有引用块的 > 和列表标记）出现 [^名字]: 就不切。
             // 写在引用块、列表里的 `> [^1]: …` 第一版漏了，被当成链接定义补到每一批开头、每批各冒出一个脚注区（第二轮审查查出）；
             // 第二版改成「文中任何位置」，代码里的 /[^a-z]:/ 也算，技术文档整篇不切（第三轮审查查出）。
             // 下面分完词还有一道：以 marked 登记的链接表为准（见 defs 那里）
             // 引用块和列表可以任意顺序套（`1. > [^1]: …`）。下面链接表那道兜不住这种：定义内容有空格时不是合法的链接定义，不会登记
             if (/^[ \t]*(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]*)*\[\^[^\]\n]+\]:/m.test(body)) return null;
-            // 跟编辑页目录的 tocMarked 一样用单独的实例，只带会影响「块怎么切」的公式扩展（没有自己的状态）和探针。
-            // 不能用全局 marked 的分词：脚注扩展把状态存在自己身上，只有完整的 marked.parse 才复位（见 sourceHeadings 的说明）。
-            // 探针放最后：marked 把后注册的块级扩展排在前面先问，探针得排第一个才每块都问得到。
-            blockLexMarked = blockLexMarked || new marked.Marked({ gfm: true, breaks: true }, { extensions: [mathBlockExtension, mathExtension, chunkProbeExtension], tokenizer: chunkDefTokenizer });
             const src = body.replace(/\r\n|\r/g, '\n');
-            const lexer = new marked.Lexer(blockLexMarked.defaults);
-            const top = [];
-            probeTop = top; probeLog = []; probeDefs = [];
-            try { lexer.blockTokens(src, top); }   // 只切块：不跑行内分词，也不产出 HTML
-            finally { probeTop = null; }
-            const log = probeLog, defTokens = probeDefs; probeLog = null; probeDefs = null;
-            log.push(0, top.length, defTokens.length);
+            const { lexer, top, log, defTokens } = blockLex(src);
             // 第 j 步：从原文 start[j] 开始认一块；cnt[j] 是认之前顶层已有几个 token
             const n = log.length / 3 - 1;
             const start = j => src.length - log[3 * j], cnt = j => log[3 * j + 1];
@@ -101,16 +135,22 @@
             // HTML 那一层（切口在不在没闭合的 <details>、<b> 里）这里不管，交给 renderChunked 用浏览器自己的解析器当场核对（见 BATCH_PROBE）。
             // 也不切在空行块前面：空行本来什么都不输出，切在它前面，这一片就以「后面没有空行的段落」结尾，
             // renderChunked 的探针会被当成段落续行吞进去、判成不干净，反复并批（2026-10-31 量到几秒的长任务）。切在空行后面。
-            const pieces = [];
-            let from = 0;
+            const pieces = [], glue = new Set();   // glue：这一片是上一片那个长段落的下半截
+            let from = 0, fromToken = 0;
+            const add = (to, toToken) => {
+                const text = src.slice(from, to), solid = text.length > LONG_PARAGRAPH && top.slice(fromToken, toToken).filter(t => t.type !== 'space');
+                if (solid && solid.length === 1 && solid[0].type === 'paragraph') splitLongParagraph(text).forEach((part, k) => { if (k) glue.add(pieces.length); pieces.push(part); });
+                else pieces.push(text);
+                from = to; fromToken = toToken;
+            };
             for (let j = 1; j < n; j++) {
                 // 只切在行首：start() 截在缩进的「  $$」前面时，前面的空格留在上一块里，切口在行中间。
                 // 探针得接在一行开头才能当 HTML 块；原来在这种地方补一个换行，那几个空格就变成了空白行、改了上一段的输出（第二轮审查查出）
-                if (cnt(j + 1) > cnt(j) && top[cnt(j)].type !== 'space' && src.charCodeAt(start(j) - 1) === 10) { pieces.push(src.slice(from, start(j))); from = start(j); }
+                if (cnt(j + 1) > cnt(j) && top[cnt(j)].type !== 'space' && src.charCodeAt(start(j) - 1) === 10) add(start(j), cnt(j));
             }
-            pieces.push(src.slice(from));
+            add(src.length, top.length);
             if (pieces.length < 2) return null;
-            return { pieces, defs };
+            return { pieces, defs, glue };
         }
         // 引用式链接 [文字][名字] 的定义可能写在别的批里：每批开头补上「这一批里出现过的名字」对应的定义（定义本身不显示任何东西）。
         // 只补用得到的：全补的话 5000 个定义的文档每批都要把 167 KB 的定义重新解析一遍（审查查出）。
@@ -214,7 +254,7 @@
         // 每次让出之后看一眼，内容一长到够得着就跳过去，之后的内容都挂在下面、不会再把它挤走。
         // 渲染期间人自己滑过（userScrolledReadSince）就不替他跳了。只在让出之后看：那时浏览器刚排完版，读 scrollHeight 不用现排。
         // skipMermaid：渲染到页面外的容器里时先不画图（Mermaid 要量尺寸，得挂上页面再画），由调用方换上之后再画
-        async function renderChunked({ pieces, defs }, target, stale, restore, skipMermaid) {
+        async function renderChunked({ pieces, defs, glue = new Set() }, target, stale, restore, skipMermaid) {
             let restorePending = !!restore;
             const startedAt = performance.now();
             const tryRestore = (final) => {
@@ -266,7 +306,7 @@
             };
             for (const p of pieces) restLen += p.length;
             for (let i = 0; i < pieces.length;) {
-                const first = i === 0;
+                const first = i === 0, glued = glue.has(i);
                 // 每批有一笔跟字数无关的固定开销（DOMPurify 每次调用都要过一遍初始化），只按时间定批大小的话，设备越慢批越碎、
                 // 这笔开销越大：限速 8 倍时 1809 批，DOMPurify 从 0.36 秒涨到 22.7 秒（2026-11-01 实测）。所以除第一批外不小于 MIN_BATCH_CHARS
                 // 公式多的内容慢几十倍，下限再按 MAX_BATCH_MS 封顶，不让它把一批撑成长任务
@@ -318,6 +358,8 @@
                         yielded += used;
                     }
                 }
+                if (glued) box.firstElementChild?.classList.add('para-cont');
+                if (glue.has(i)) box.lastElementChild?.classList.add('para-open');
                 decorateRendered(box, usedSlugs);
                 if(mathSite){await typeset(box,stale);if(stale())return false}
                 if (convertMermaid(box)) hasMermaid = true;
@@ -349,7 +391,7 @@
         // 一张一张画，某一张写错了只在它的位置显示提示，不影响别的图和后面的目录。
         // 原来整批 await mermaid.run 出错没接住：异常冒出去，阅读页的目录停在上一篇（P2-1）。
         async function runMermaid(nodes, isStale) {
-            if(!await loadModule('vendor/mermaid/dist/mermaid.min.js',()=>window.mermaid)){nodes.forEach(node=>showMermaidError(node,Error('图表模块未加载，再次打开会重试')));return}
+            if(!await loadModule('vendor/mermaid/dist/mermaid.min.js',()=>typeof window.mermaid?.initialize==='function')){nodes.forEach(node=>showMermaidError(node,Error('图表模块未加载，再次打开会重试')));return}
             mermaid.initialize({ startOnLoad: false, theme: document.body.getAttribute('data-theme') === 'dark' ? 'dark' : 'default' });
             for (const node of nodes) {
                 if (isStale && isStale()) return;
