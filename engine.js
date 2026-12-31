@@ -25,8 +25,58 @@
         const SLICE_MS = 32, BATCH_MS = 10, MAX_BATCH_MS = 55;
         let MIN_BATCH_CHARS = 16 * 1024;
         const MAX_FLUSH_CHARS = 64 * 1024;   // 一次最多挂这么多。加了等帧之后 64K 比 128K 总时长和最长任务都好（2026-11-02 实测）
-        const APP_BUILD = '2026-12-28b';   // 改 index.html 上线时手动改，真机靠它认版本
+        const APP_BUILD = '2026-12-30';   // 改 index.html 上线时手动改，真机靠它认版本
         const MIN_CHUNKED_CHARS = 32 * 1024;
+        // ================= 让「^ 开头」的规则在 Safari 上只看开头 =================
+        // 2026-12-30：Safari 内核打开 2.5 MB 的文档，第一屏出来之前就整页冻住几分钟；同一份在 Chrome 上没事。
+        // marked 每认一块，都拿 table / html / hr / blockquote / lheading 这些正则去试「剩下的全文」。它们都以 ^ 开头，
+        // 开头对不上本该立刻放弃，Chrome 是这样；可 WebKit 的正则引擎碰到某些写法就不做这个优化，从每一个位置都试一遍才认输
+        // （测出来的一种是「括号组至少重复几次」，比如分隔线规则里的 (?:-[\t ]*){3,}，表格、引用两条里也嵌着它）。于是每认一块的代价 = 剩下的全文长度，
+        // 块数 × 全文长度，平方级：WebKitGTK 2.52 实测 0.2 / 0.4 / 0.8 MB 分别卡 1.7 / 6 / 24 秒。
+        // 加粘连标志 y（只在 lastIndex 处匹配），每次先把 lastIndex 归零，跟原来「^ 且不带 m」的意思一模一样，只是不许引擎往后找。
+        // 只改「每个顶层分支都以 ^ 开头、不带 g / m」的规则，别的原样不动。规则表是 marked 全局共用的，改一次各个实例都生效。
+        // 升级 marked 后这段照样适用，别删；tests/anchor.cjs 核对改前改后逐条结果相同，并在 WebKit 上查有没有退回平方级。
+        function anchorsEveryBranch(source) {
+            let depth = 0, inClass = false, atStart = true;
+            for (let i = 0; i < source.length; i++) {
+                const c = source[i];
+                if (atStart) { if (c !== '^') return false; atStart = false; continue; }
+                if (c === '\\') i++;
+                else if (inClass) inClass = c !== ']';
+                else if (c === '[') inClass = true;
+                else if (c === '(') depth++;
+                else if (c === ')') depth--;
+                else if (c === '|' && !depth) atStart = true;
+            }
+            return !atStart;
+        }
+        function onlyAtStart(re) {
+            if (/[gmy]/.test(re.flags) || !anchorsEveryBranch(re.source)) return re;
+            const fast = new RegExp(re.source, re.flags + 'y');
+            fast.exec = function (text) { this.lastIndex = 0; return RegExp.prototype.exec.call(this, text); };   // test() 也走这里（规范如此）
+            return fast;
+        }
+        // 行内规则不动：它们只看一段里的字，没有「剩下的全文」这个问题
+        if (window.parserReady) for (const rules of Object.values(marked.Lexer.rules.block))
+            for (const name of Object.keys(rules)) if (rules[name] instanceof RegExp) rules[name] = onlyAtStart(rules[name]);
+        // 「标题下面画一行 === 或 ---」这条规则，在 Safari 上是一个字一个字慢慢试的：2.5 MB 文档全是普通段落也要白花 0.7 秒。
+        // 它要配上，这一段里必须有一行以 = 或 - 开头（前面最多三个空格），而且中间不能隔空行。先快速看一眼，没有就不用试了；
+        // 拿不准的一律交给原来的正则，所以只会少做无用功，不会改变结果。
+        // 最多往下看 20 行：全文没有空行的文档要是一直找下去，每块都扫到文末，又成了平方级（bigdoc.cjs 的 noblank 查出来的）。
+        function mayHaveUnderline(text) {
+            for (let p = text.indexOf('\n'), lines = 0; p !== -1; p = text.indexOf('\n', p + 1)) {
+                if (++lines > 20) return true;
+                let q = p + 1, c;
+                while ((c = text.charCodeAt(q)) === 32 || c === 9) q++;
+                if (c === 61 || c === 45) return true;
+                if (c === 10 || q >= text.length) return false;
+            }
+            return false;
+        }
+        if (window.parserReady) for (const rules of Object.values(marked.Lexer.rules.block)) {
+            const re = rules.lheading, exec = re.exec;
+            if (re instanceof RegExp && !re.quick) { re.quick = true; re.exec = function (text) { return mayHaveUnderline(text) ? exec.call(this, text) : null; }; }
+        }
         let blockLexMarked = null;
         // 「探针」：一个永远不匹配的块级扩展。marked 每认一个块之前都先问一遍块级扩展（会把剩下的原文和正在填的 token 数组传进来），
         // 借这一下记下：这一块从原文第几个字开始、此刻顶层已经有几个 token、已经认到几个链接定义。

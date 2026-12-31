@@ -1,11 +1,11 @@
 # 数学公式阅读器（Mathematical-formulas）现状与交接
 
 > 给下一次接手的人（包括换了会话的 Claude）。改这个仓库之前先读这份；改完如果改变了下面写的任何一条，回来更新。
-> 最后更新 2026-12-28。原有决策和历史测量保留在下方，当前入口见本节。
+> 最后更新 2026-12-30。原有决策和历史测量保留在下方，当前入口见本节。
 
 ## 当前状态
 
-2026-12-28 更新（跟 markdown-reader 同步，见文末「2026-12-28」一节）。根目录下的脚本和 library.css 两站逐字相同，改了一边就整份拷到另一边；站点差异只在 index.html、sw.js 清单和 tests/verify.cjs 里，脚本里用 `mathSite` 区分。两站沿用 GitHub Pages 分支根目录。入口 index.html 配合根目录脚本、library.css 和 vendor/，不再依赖第三方 CDN。不要单独发布首页。改完资源执行 node tests/cache.cjs --write，再用 node tests/cache.cjs 核对清单。
+2026-12-30 从 markdown-reader 同步了 Safari 大文档修复，2026-12-28 做过全面审查（都见文末）。根目录下的脚本和 library.css 两站逐字相同，改了一边就整份拷到另一边；站点差异只在 index.html、sw.js 清单和 tests/verify.cjs 里，脚本里用 `mathSite` 区分。两站沿用 GitHub Pages 分支根目录。入口 index.html 配合根目录脚本、library.css 和 vendor/，不再依赖第三方 CDN。不要单独发布首页。改完资源执行 node tests/cache.cjs --write，再用 node tests/cache.cjs 核对清单。
 - 两站在同一浏览器、同一网站来源下共用 IndexedDB 数据库 md-reader-library。database.js 初次迁移核对文档、正文、分类和数量，保留 localStorage 的 md-pro-db 原文。旧页面后续写入不会自动覆盖新版。遇到提示，从备份菜单下载旧库，核对后合并。切换设备不会同步。升级前先在旧窗口保存并导出，关闭两站的旧页面后重新打开。
 - 文档变更用 await mutateDB，事务核对库版本。正文版本独立于标题和分类。edit.js 按窗口保存草稿，旧草稿与新版冲突时只允许另存。新建未保存的草稿也可从首页更多菜单找回。保留明确放弃和意外离开的区别。
 - backup.js 支持 JSON 和带附件的 .mdrb。替换前保留最近一次文档库副本，合并分别比较正文时间 timestamp 与名称、分类、标签等的修改时间 metaAt。旧格式缺少 metaAt 时依次参考 modified、timestamp。同一字段组时间相同保留本机值。导出包含当前文档、分类及关联图片，草稿、历史、回收站和暂停任务不在导出范围。清网站数据可能丢失这些内容。重要文档请独立备份。
@@ -31,6 +31,7 @@
 - node tests/edge.cjs 检查加载失败重试、暂停续传、搜索跨页和离开清理。node tests/cycle.cjs 核对四十次开关后的元素、监听、预览和取消。node tests/offline.cjs 检查断网重开。
 - node tests/screen.cjs 核对 320、390、430、768、1280 以及结果跳转。node tests/compare.cjs 使用 tests/spec.json 执行固定 464 个 CommonMark 结构对照和长文、表格、公式测试。排除原始 HTML、图片等与扩展或净化冲突的样本。结构差异包含换行和扩展，不等于缺陷数。
 - node tests/audit.cjs 是 2026-12-28 审查的回归测试，后面跟旧版目录可以看旧版哪些是红的，ONLY 可筛选。node tests/preview.cjs 随机编辑后核对分段预览（SEED、ROUNDS 可调）。node tests/update.cjs 检查离线缓存升级。
+- node tests/anchor.cjs 核对块级规则改成「只看开头」以后结果跟原版 marked 逐字相同、切块用时线性增长。
 - node tests/perf.cjs 用合成短文测试一万和十万篇。dur 为写入时间，ready 从开始写入算到索引就绪。这个测量包含浏览器开销，不能外推到长文库或真实手机。
 
 ## 二、改之前必须知道的约束
@@ -128,6 +129,20 @@
 - **编辑预览**：没变的公式直接搬已经排好的（`poolMath`、`mathSpare`），只排新写的、改过的。72 KB、1500 个公式的文档（旧 → 新）：改一个公式 1.95 → 1.0 秒，改一个字 0.40 → 0.33 秒，进编辑页 1.2 → 0.85 秒。
 - 公式识别规则没有变：1.2 万份随机文档、652 份规范样本、20 份大文档，新旧解析结果逐字相同。
 - 本站没有代码行号，行号相关的改动没有带过来。
+
+## 2026-12-30 Safari 上打开大文档卡几分钟（从 markdown-reader 同步）
+
+原因、改法和试过没采用的办法写在 markdown-reader PROJECT_STATUS 的同名一节。本站的 engine.js 原来跟那边修复前逐字相同，所以有同样的问题；这次整份拷过来，加了 tests/anchor.cjs，重写了 sw.js 清单，本站自己的代码没有改。
+
+本站实测（WebKitGTK 2.52.6，390 宽，合成语料，最长卡顿，旧 → 新）：
+
+- 普通文档 0.2 / 0.4 / 0.8 MB：1.7 / 4.3 / 17.1 秒 → 都在 0.3 秒以内。
+- 0.76 MB、498 个公式：21.2 → 0.35 秒。0.29 MB、1488 个公式：7.9 → 0.5 秒。
+- 2.5 MB、1666 个公式：旧版第一屏 210 秒、整段冻住；新版第一屏 0.3 到 0.5 秒，全部排完 10 到 12 秒，最长卡顿 0.4 到 0.5 秒。剩下的时间主要是 MathJax 排公式，期间能看能滑。
+- 带脚注的 2.5 MB 文档仍整篇渲染，要卡 2 秒左右。
+- 新旧 `marked.parse` 在 6661 份文档（规范样本、随机公式组合、大文档）上逐字相同。
+
+本站没有在 iPhone 真机上测过。
 
 ### 版本回退
 
