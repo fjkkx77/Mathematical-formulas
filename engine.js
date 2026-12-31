@@ -25,7 +25,7 @@
         const SLICE_MS = 32, BATCH_MS = 10, MAX_BATCH_MS = 55;
         let MIN_BATCH_CHARS = 16 * 1024;
         const MAX_FLUSH_CHARS = 64 * 1024;   // 一次最多挂这么多。加了等帧之后 64K 比 128K 总时长和最长任务都好（2026-11-02 实测）
-        const APP_BUILD = '2026-12-31';   // 改 index.html 上线时手动改，真机靠它认版本
+        const APP_BUILD = '2026-12-31b';   // 改 index.html 上线时手动改，真机靠它认版本
         const MIN_CHUNKED_CHARS = 32 * 1024;
         // ================= 让「^ 开头」的规则在 Safari 上只看开头 =================
         // 2026-12-30：Safari 内核打开 2.5 MB 的文档，第一屏出来之前就整页冻住几分钟；同一份在 Chrome 上没事。

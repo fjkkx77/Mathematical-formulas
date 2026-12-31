@@ -1994,6 +1994,7 @@
         function renderHomeContinue() {
             homeContinue.innerHTML = '';
             offerFreshDraft();
+            offerBackup();
             const id = lsGet('mf-last-doc');
             const file = id && byId.get(id);
             if (!file) return;

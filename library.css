@@ -23,6 +23,10 @@
 #filter-fields select{max-width:100%;color:var(--text-main);font-size:16px}
 #filter-fields{margin-bottom:14px}
 #home-continue:not(:empty){margin:12px 0 20px}
+#backup-row{position:relative;margin:12px 0 20px}
+#home-continue:not(:empty)+#backup-row{margin-top:-8px}
+.library #backup-row .continue-btn{padding-right:68px}
+.library #backup-row .later{position:absolute;right:6px;top:50%;transform:translateY(-50%);min-width:52px;min-height:44px;padding:0;font-size:14px;color:var(--hint);background:none;border:0}
 .library .continue-btn{flex-direction:row;width:100%;max-width:none;background:var(--wash);border:1px solid color-mix(in srgb,var(--accent) 18%,transparent);display:flex;align-items:center;text-align:left;gap:16px;padding:14px 18px;margin:0;border-radius:14px}
 .continue-btn .cl{white-space:nowrap;font-weight:600;font-size:14px}
 .continue-btn .ct{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;color:var(--text-main);font-size:15px}
@@ -104,7 +108,7 @@
 @media(max-width:375px){header{padding-inline:4px}.header-section{gap:0}.header-center{padding:0 4px}.logo-text{font-size:15px;white-space:nowrap}.library-top button i:not(.fa-ellipsis){display:none}.library-top h1{font-size:22px}#total{font-size:12px}#order{font-size:13px;max-width:32%}.library-top .lib-actions{gap:4px}}
 @media(prefers-reduced-motion:no-preference){.library button,.lib-row{transition:background-color .16s}.collection,.shelf{animation:enterLibrary .22s ease-out}@keyframes enterLibrary{from{opacity:0;transform:translateY(5px)}}}
 
-.library.searching #home-continue,.library.searching .shelf{display:none}
+.library.searching #home-continue,.library.searching #backup-row,.library.searching .shelf{display:none}
 .library.searching .library-grid{grid-template-columns:1fr}
 @media(max-width:380px){.query-row input::placeholder{font-size:14px}}
 

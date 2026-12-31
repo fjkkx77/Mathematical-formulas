@@ -1,0 +1,47 @@
+// 首页的备份提醒（backup.js 的 offerBackup）：该提醒时提醒，不该提醒时不出现，点了真的导出
+const assert=require('node:assert/strict'),fs=require('node:fs')
+require('./browser.cjs')(async p=>{
+ const DAY=86400000,errors=[];p.on('pageerror',e=>errors.push(e.message))
+ const row=()=>p.evaluate(()=>document.getElementById('backup-row')?.innerText.replace(/\s+/g,' ').trim()||'')
+ const home=()=>p.evaluate(async()=>{await switchState('home')})
+ const set=o=>p.evaluate(o=>{for(const k in o)o[k]==null?localStorage.removeItem(k):localStorage.setItem(k,o[k])},o)
+ const add=(...t)=>p.evaluate(async t=>{for(const x of t)await createFile(x,'# '+x+'\n\n正文')},t)
+ const ok=(v,s)=>{assert.ok(v,s);console.log('OK',s)}
+ await p.evaluate(()=>mutateDB(db=>{db.files=[]}))
+ await add('甲','乙');await p.evaluate(()=>mutateDB(db=>{for(const id of ['sample','sample-math'])db.files.push({id,title:id,content:'x',timestamp:Date.now(),folderId:'root'})}));await home()
+ ok(await row()==='','两篇文档加两篇自带示例：不提醒')
+ await add('丙');await home();ok(/该备份了/.test(await row())&&/3 篇只存在本机/.test(await row()),'第三篇存进来：提醒 '+await row())
+ for(const [w,h] of [[320,640],[390,844],[768,1024],[1280,800]]){
+  await p.setViewportSize({width:w,height:h})
+  const r=await p.evaluate(()=>{const b=document.querySelector('#backup-row .continue-btn').getBoundingClientRect(),t=document.querySelector('#backup-row .ct'),c=t.getBoundingClientRect(),l=document.querySelector('#backup-row .later').getBoundingClientRect();return {over:document.documentElement.scrollWidth>innerWidth,cut:t.scrollWidth>t.clientWidth,gap:l.left-c.right,inside:l.right<=b.right&&l.top>=b.top-1&&l.bottom<=b.bottom+1,tap:Math.min(l.width,l.height)}})
+  ok(!r.over&&!r.cut&&r.gap>=0&&r.inside&&r.tap>=44,w+' 宽：文字完整、按钮不重叠 '+JSON.stringify(r))
+ }
+ await p.setViewportSize({width:390,height:844})
+ const [file]=await Promise.all([p.waitForEvent('download'),p.click('#backup-row .continue-btn')])
+ const data=JSON.parse(fs.readFileSync(await file.path(),'utf8'));await p.waitForFunction(()=>!document.getElementById('backup-row'))
+ ok(data.db.files.length===5&&/请确认文件已保存/.test(await p.evaluate(()=>toastEl.textContent)),'点一下就导出全部，提醒随即消失')
+ await home();ok(await row()==='','刚备份过：不提醒')
+ // 往前拨备份时间，当作过了很久
+ const old=Date.now()-45*DAY
+ await p.evaluate(old=>mutateDB(db=>{for(const f of db.files)f.timestamp=f.modified=old-1000}),old);await set({'mdr-last-export':old})
+ await p.evaluate(old=>{for(const f of byId.values()){f.timestamp=f.modified=old-1000;f.metaAt=0}},old)
+ await home();ok(await row()==='','45 天没备份，但一篇都没动过：不提醒')
+ await add('丁');await home();ok(/上次 45 天前/.test(await row())&&/1 篇还没备份/.test(await row()),'新增一篇：只报没备份的那一篇 '+await row())
+ await set({'mdr-last-export':Date.now()-20*DAY});await home();ok(await row()==='','20 天前备份过：还不到时候')
+ await set({'mdr-last-export':Date.now()+99*DAY});await home();ok(/篇只存在本机/.test(await row()),'设备时间调回来过：记录不可信，照样提醒')
+ await p.evaluate(()=>{queryInput.value='甲';queryInput.dispatchEvent(new Event('input'))});await p.waitForSelector('.library.searching',{timeout:5000})
+ ok(await p.evaluate(()=>getComputedStyle(document.getElementById('backup-row')).display)==='none','正在搜索时不占地方')
+ await p.evaluate(()=>{queryInput.value='';queryInput.dispatchEvent(new Event('input'))});await p.waitForSelector('.library:not(.searching)')
+ await p.click('#backup-row .later');await home();ok(await row()==='','点「稍后」就收起')
+ await set({'mdr-backup-later':Date.now()-1});await home();ok(await row()!=='','过了 7 天再提醒')
+ await p.evaluate(async()=>{await openDoc([...byId.keys()][0])});ok(await p.evaluate(()=>!document.getElementById('backup-row')?.offsetParent),'阅读页里看不到')
+ await p.evaluate(()=>{window.snapshot=async()=>{throw Error('测试故障')}});await home();await p.click('#backup-row .continue-btn')
+ await p.waitForFunction(()=>/备份没有完成/.test(document.body.innerText));ok(/点一下导出/.test(await row())&&await p.evaluate(()=>!document.querySelector('#backup-row .continue-btn').disabled),'导出失败：提醒还在，可以再点')
+ await p.keyboard.press('Enter')
+ // 换新设备：空库里恢复备份，手里就有一份，不马上催
+ await p.evaluate(()=>mutateDB(db=>{db.files=[]}));await set({'mdr-last-export':null,'mdr-backup-later':null})
+ await p.reload();await p.waitForFunction('window.libraryLoaded')
+ await p.evaluate(d=>{window.ask=async()=>'merge';window.confirmAsk=async()=>true;return restoreData(d.db)},data);await home()
+ ok(await p.evaluate(()=>byId.size)===5&&await row()==='','空库刚恢复备份：不催')
+ assert.deepEqual(errors,[]);console.log('OK 没有脚本报错')
+})

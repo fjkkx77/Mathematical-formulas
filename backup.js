@@ -50,9 +50,36 @@ async function exportAll(ids){
         if(db.assets.length||db.files.some(f=>f.content instanceof Blob)||textBytes(db.files)>PACK_BYTES){
             downloadText(base+'.mdrb',packLibrary(db),'application/octet-stream');
         }else downloadText(base+'.json',JSON.stringify({app:'markdown-reader',format:2,exportedAt:new Date().toISOString(),db}),'application/json');
-        if(!ids)lsSet('mdr-last-export',String(Date.now()));
-        notify('已生成 '+db.files.length+' 篇文档的备份');
+        if(!ids){lsSet('mdr-last-export',String(Date.now()));offerBackup()}
+        notify('已生成 '+db.files.length+' 篇文档的备份，请确认文件已保存',3200);
     }catch(e){showAlert('备份没有完成',e.message)}
+}
+// 首页的备份提醒（2026-12-31）。文档只存在浏览器里，没有云端副本，隔太久没备份就提一句。
+// 自带示例不算；上次备份后没有新增、没有改过的不提醒，那份备份还是全的。两站同域名，记录共用，备份一次两边都不再提醒。
+const DAY=86400000,BACKUP_DAYS=30,BACKUP_MIN=3;
+function backupDue(now=Date.now()){
+    if(!library||+lsGet('mdr-backup-later')>now)return null;
+    let last=+lsGet('mdr-last-export')||0;
+    if(last>now)last=0;   // 设备时间调回来过，记录不可信
+    const own=[...byId.values()].filter(f=>f.id!=='sample'&&f.id!=='sample-math');
+    if(!last)return own.length<BACKUP_MIN?null:{last,count:own.length};
+    const count=now-last>BACKUP_DAYS*DAY?own.filter(f=>Math.max(f.modified||0,f.timestamp||0,f.metaAt||0)>last).length:0;
+    return count?{last,count}:null;
+}
+function offerBackup(){
+    el('backup-row')?.remove();
+    const due=currentState==='home'&&backupDue();
+    if(!due)return;
+    const row=document.createElement('div');row.id='backup-row';
+    const label=document.createElement('span');label.className='cl';
+    label.append(icon('box-archive'),' 该备份了'+(due.last?' · 上次 '+Math.floor((Date.now()-due.last)/DAY)+' 天前':''));
+    const text=document.createElement('span');text.className='ct';
+    text.textContent=due.count+(due.last?' 篇还没备份，点一下导出':' 篇只存在本机，点一下导出');
+    const go=button('',async()=>{go.disabled=true;text.textContent='正在准备…';await exportAll();offerBackup()},'continue-btn');
+    go.append(label,text);
+    const later=button('稍后',()=>{lsSet('mdr-backup-later',String(Date.now()+7*DAY));offerBackup();notify('7 天内不再提醒')},'later');
+    row.append(go,later);
+    homeContinue.after(row);
 }
 fileRestoreInput.onchange=e=>{
     const file=e.target.files[0];e.target.value='';if(file)restoreFromFile(file);
@@ -112,7 +139,7 @@ async function restoreData(data,packed=false) {
         if(!files.length&&!packed)return showAlert('备份是空的','没有可恢复的文档。');
         if(!await confirmLeaveEdit())return;
         await syncDB();
-        const v=revision,conflicts=files.filter(x=>byId.has(x.id)).length;
+        const v=revision,fresh=!byId.size,conflicts=files.filter(x=>byId.has(x.id)).length;
         const mode=await ask({title:'从备份恢复',message:'有效 '+files.length+' 篇 · 异常 0 · 编号冲突 '+conflicts+' 篇\n'+folders.length+' 个分类，'+assets.length+' 份附件。\n合并时分别保留较新的正文和分类信息。替换会保留一份可恢复的旧库。',buttons:[
             {text:'合并',value:'merge',bold:true},{text:'替换全部',value:'replace',style:'destructive'},{text:'取消',style:'cancel'}]});
         if(!mode||!['merge','replace'].includes(mode))return;
@@ -158,6 +185,7 @@ async function restoreData(data,packed=false) {
             }
         }});
         if(!ok)return;
+        if(replace||fresh)lsSet('mdr-backup-later',String(Date.now()+BACKUP_DAYS*DAY));   // 整库刚从备份来，手里就有一份
         closeDrawer();notify('文档库已恢复，共 '+byId.size+' 篇');
         if(currentState!=='home'&&currentFile&&byId.has(currentFile.id))await openDoc(currentFile.id,{force:true,skipConfirm:true});
         else await switchState('home');

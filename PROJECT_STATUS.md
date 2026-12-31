@@ -30,6 +30,7 @@
 - node tests/cross.cjs 检查异常备份、替换快照、窗口冲突、附件及 128 MiB 文件。两站相邻时从父目录运行 node markdown-reader/tests/cross.cjs . markdown-reader Mathematical-formulas 检查跨站写入。
 - node tests/edge.cjs 检查加载失败重试、暂停续传、搜索跨页和离开清理。node tests/cycle.cjs 核对四十次开关后的元素、监听、预览和取消。node tests/offline.cjs 检查断网重开。
 - node tests/screen.cjs 核对 320、390、430、768、1280 以及结果跳转。node tests/compare.cjs 使用 tests/spec.json 执行固定 464 个 CommonMark 结构对照和长文、表格、公式测试。排除原始 HTML、图片等与扩展或净化冲突的样本。结构差异包含换行和扩展，不等于缺陷数。
+- node tests/backup.cjs 检查首页备份提醒：该提醒、不该提醒的各种情况，四种宽度下的样子，点了真的导出。
 - node tests/toc.cjs 检查大文档排版途中的目录：一开始就列全、点没排到的章节会跳过去、排完跟正文一致，含随机文档（SEED、ROUNDS 可调）。
 - node tests/audit.cjs 是 2026-12-28 审查的回归测试，后面跟旧版目录可以看旧版哪些是红的，ONLY 可筛选。node tests/preview.cjs 随机编辑后核对分段预览（SEED、ROUNDS 可调）。node tests/update.cjs 检查离线缓存升级。
 - node tests/anchor.cjs 核对块级规则改成「只看开头」以后结果跟原版 marked 逐字相同、切块用时线性增长。
@@ -155,6 +156,13 @@
   - 「目录里有条目」不再等于「排完了」，要看 `earlyToc` 是不是空的（bigdoc.cjs 原来用前者当信号，已改）。
   - 夹在一段文字中间的 `<h2>` 切分时认不出，排完才补上。带脚注、不能分批的文档还是排完才有目录。
   - 测试里别用计时器等排版途中的时刻：排版任务优先，计时器经常等排完了才轮到，会测了个空。
+
+## 2026-12-31 首页备份提醒（两站同步）
+
+- 文档只存在浏览器里，没有云端副本，原来只有备份菜单里写着上次导出时间，没人会去看。现在首页在「继续阅读」下面出一行提醒（backup.js 的 `offerBackup`），点一下直接导出全部，「稍后」收起 7 天。
+- 什么时候提醒（`backupDue`）：自己的文档满 3 篇（示例不算）还没导出过，或者离上次导出超过 30 天、期间又有新增或修改。没动过就不提醒，那份备份还是全的。空库恢复或「替换全部」之后 30 天内不提醒。
+- 记录在 localStorage 的 `mdr-last-export`、`mdr-backup-later`，两站同域名共用，备份一次两边都算。只要生成了文件就算导出过，浏览器不会告诉网页用户最后有没有存下来，所以提示里写了「请确认文件已保存」。
+- 回归见 tests/backup.cjs。
 
 ### 版本回退
 
