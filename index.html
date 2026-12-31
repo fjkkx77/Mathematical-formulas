@@ -154,6 +154,8 @@
         @media (min-width: 768px) { .toc-sidebar.collapsed { width: 0; border: none; padding: 0; overflow: hidden; } }
         .toc-title { font-size: 12px; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; padding: 0 20px 10px; letter-spacing: 0.5px; }
         .toc-link { display: block; padding: 8px 20px; color: var(--text-main); text-decoration: none; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-left: 3px solid transparent; }
+        /* 手机上目录栏关着、正文还在分批排版时，条目先不参与排版：不然每画一帧浏览器都要逐条看一遍可见性，慢手机上总时长多一成以上 */
+        @media (max-width: 767px) { .toc-sidebar.listing:not(.mobile-open) #toc-content { display: none; } }
         .toc-link:active { background: rgba(128,128,128,0.1); }
         .toc-h1 { font-weight: 600; } .toc-h2 { padding-left: 30px; } .toc-h3 { padding-left: 40px; font-size: 13px; color: var(--text-secondary); }
         /* 四级标题原来没写，退回到 .toc-link 的 20px，比二、三级还浅 */
@@ -1340,7 +1342,7 @@
             if(prevState==='edit'){releaseView(editorPreview);editorTextarea.value='';originalContent=''}
             if(prevState!=='home')releaseFiles();
             if (prevState === 'read') { saveReadPos(); lastReadScroll = vRead.scrollTop; }
-            if(prevState==='read'){releaseView(readerContent,newState==='edit');draftBarSlot.replaceChildren();tocContent.replaceChildren();tocLinks=[];hasToc=false;}
+            if(prevState==='read'){releaseView(readerContent,newState==='edit');draftBarSlot.replaceChildren();tocContent.replaceChildren();tocLinks=[];earlyToc=null;tocSidebar.classList.remove('listing');hasToc=false;}
             // 离开阅读页：还在跑的分块渲染作废，别在藏起来的阅读区里接着跑、跟编辑页抢主线程（审查查出）。
             // 回到阅读页时总会重新渲染一遍，不靠这次的结果
             if (prevState === 'read' && newState !== 'read') renderSeqs.set(readerContent, (renderSeqs.get(readerContent) || 0) + 1);
@@ -1374,7 +1376,7 @@
                 const renderStartedAt = performance.now();
                 if (!backToEditSpot) setReadScrollTop(vRead, 0);
                 // 渲染之前先猜这篇有没有目录，把电脑上的目录栏先开 / 关到位（见 guessHasToc）；旧目录先撤掉，免得点到上一篇的标题
-                tocContent.innerHTML = ''; tocLinks = [];
+                tocContent.innerHTML = ''; tocLinks = []; earlyToc = null; tocSidebar.classList.remove('listing');
                 if(currentFile.content instanceof Blob){hasToc=false;updateTocLayout(); headerUI.btnReadEdit.classList.add('hidden');headerUI.btnReadCopy.classList.add('hidden');return sourceViewer(currentFile)}
                 hasToc = guessHasToc(currentFile.content);
                 updateTocLayout();
@@ -1882,6 +1884,8 @@
         const openTocMobile = () => {
             // 编辑页：先收起键盘（目录盖在编辑框上，键盘留着只会挡住下半截目录），再按当前内容现做一份目录
             showLayer(tocOverlay); tocSidebar.classList.add('mobile-open');
+            // 排版途中目录关着时条目是藏着的，滚不到当前那一节，打开时补上
+            if (tocSidebar.classList.contains('listing')) { const link = activeTocLink; activeTocLink = null; setActiveTocLink(link); }
             if (currentState === 'edit') { editorTextarea.blur(); generateEditTOC(true); }
         };
         const closeTocMobile = () => { if (!tocSidebar.classList.contains('mobile-open')) return; hideLayer(tocOverlay); tocSidebar.classList.remove('mobile-open'); };
@@ -2271,12 +2275,16 @@
             tocRowsMeasured = true;
         }
         function generateTOC() {
-            tocContent.innerHTML = '';
-            tocLinks = [];
-            measureTocRows();
             // 脚注区自带一个读屏用的「脚注」标题（视觉上藏起来了），不进目录
             const headings = Array.from(readerContent.querySelectorAll('h1, h2, h3, h4')).filter(h => !h.closest('.footnotes'));
             hasToc = headings.length > 0;
+            // 分批排版时目录已经先列好了（startEarlyToc），跟正文没出入就留着，正在翻目录的人不会被弹回顶上
+            const early = earlyToc, keepTop = tocSidebar.scrollTop;
+            earlyToc = null; tocSidebar.classList.remove('listing');
+            if (early?.matches(headings)) { updateTocLayout(); early.settle(); return; }
+            tocContent.innerHTML = '';
+            tocLinks = [];
+            measureTocRows();
             if (!hasToc) tocContent.innerHTML = '<div class="toc-empty">暂无目录</div>';
             headings.forEach(h => {
                 const link = document.createElement('a'); link.href = `#${h.id}`; link.className = `toc-link toc-${h.tagName.toLowerCase()}`; link.textContent = h.textContent;
@@ -2285,6 +2293,7 @@
                 tocLinks.push({ h, link });
             });
             updateTocLayout();
+            if (early) { tocSidebar.scrollTop = keepTop; early.settle(); }
         }
 
         function updateTocLayout() {

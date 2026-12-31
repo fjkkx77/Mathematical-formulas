@@ -18,6 +18,96 @@ function endReading(t=readingTask){
     clearTimeout(t.timer);t.bar.remove();
     if(readingTask===t)readingTask=null;
 }
+// 大文档分批排版时目录先列出来（2026-12-31）。原来要等整篇排完才有：2.5 MB、1666 个公式的文档等 6 秒，慢设备几十秒，
+// 而长文档一打开最需要的就是目录。标题在切分时已经认出来了（splitForChunkedRender 的 heads），直接用。
+// 每挂上一段，就把这一段里的条目跟真正的标题元素对上；点到还没排到的，先记着，排到了跳过去，人自己滑走了就算了。
+// 排完后 generateTOC 按正文核对，有出入（比如夹在一段文字中间的 <h2>，切分时认不出）就重做。
+let earlyToc=null;
+// 标题再多就照旧排完才列：目录条目带 content-visibility，浏览器每画一帧都要逐条看一遍在不在屏幕里，
+// 2 万条时每帧多 38 ms，总时长 4.5 → 8.8 秒（2026-12-31 量到）；几百条只有一两毫秒
+const EARLY_TOC_MAX=1500;
+// 一个顶层块里的 1~4 级标题：本身就是标题的、引用和列表里面的、直接写成 <h1 align="center"> 的（README 里常见）
+function collectHeads(t,piece,out){
+    if(t.type==='heading'){if(t.depth<=4)out.push({piece,depth:t.depth,md:t.text})}
+    else if(t.type==='html'){
+        if(!/<h[1-4][\s>]/i.test(t.raw))return;
+        for(const m of t.raw.replace(/<!--[\s\S]*?(?:-->|$)/g,'').matchAll(/<h([1-4])(?=[\s>])[^<>]*>((?:(?!<\/?h[1-6])[\s\S]){0,1000})<\/h\1\s*>/gi))
+            out.push({piece,depth:+m[1],html:m[2]});
+    }
+    else if(t.type==='list')for(const x of t.items)for(const y of x.tokens)collectHeads(y,piece,out);
+    else if(t.type==='blockquote')for(const x of t.tokens)collectHeads(x,piece,out);
+}
+function startEarlyToc(heads,lexer){
+    let next=0,want=null,marked=false;
+    const items=heads.map(({piece,depth,md,html})=>{
+        const link=document.createElement('a'),item={link,piece,h:null,level:'H'+depth};
+        link.href='#';link.className='toc-link toc-h'+depth;
+        link.textContent=(html==null?plainInline(lexer.inlineTokens(md)):decodeEntities(html.replace(/<[^<>]*>/g,''))).trim();
+        link.onclick=e=>{
+            e.preventDefault();want={item,at:performance.now()+400};
+            if(!item.h)renderChunked.flushNow?.();
+            go(true);
+            if(want)notify('还在排版，排到这一节会自动跳过去',2600);
+            if(isMobileWidth())closeTocMobile();
+        };
+        return item;
+    });
+    const bind=(item,h)=>{
+        item.h=h;item.link.href='#'+h.id;if(item.link.textContent!==h.textContent)item.link.textContent=h.textContent;tocLinks.push({h,link:item.link});
+    };
+    // 这一节下面还不够一屏时先不跳：滚不到位，标题会停在屏幕中间甚至底下。排完了（final）就有多少跳多少
+    const go=(smooth,final)=>{
+        const h=want?.item.h;
+        if(!h)return;
+        if(userScrolledReadSince(want.at)){want=null;return}
+        if(!final&&readingTask&&vRead.getBoundingClientRect().bottom+h.getBoundingClientRect().top-vRead.getBoundingClientRect().top>readerContent.getBoundingClientRect().bottom)return;
+        want=null;scrollToInPane(h,vRead,smooth);
+    };
+    measureTocRows();tocSidebar.classList.add('listing');tocContent.replaceChildren(...items.map(x=>x.link));tocLinks=[];hasToc=true;updateTocLayout();
+    return earlyToc={
+        wants:to=>!!want&&want.item.piece<to,
+        mounted(found,to){
+            const from=next;
+            while(next<items.length&&items[next].piece<to)next++;
+            const mine=items.slice(from,next);
+            // 一一对得上就按顺序配（标题里有公式时，源码和排好的文字不一样，不能比文字），否则按级别和文字找
+            if(mine.length===found.length&&mine.every((x,i)=>x.level===found[i].tagName))mine.forEach((x,i)=>bind(x,found[i]));
+            else{
+                const same=s=>s.replace(/\s+/g,'');
+                let k=0;
+                for(const h of found){
+                    const at=mine.findIndex((x,i)=>i>=k&&x.level===h.tagName&&same(x.link.textContent)===same(h.textContent));
+                    if(at>=0){bind(mine[at],h);k=at+1}
+                }
+            }
+            go(false);
+            // 第一段一出来就标出「读到哪一节」。留到排完才标的话，目录栏会在那时滚回这一条，正在翻目录的人被弹回顶上
+            if(!marked&&tocLinks.length){marked=true;const y=tocSidebar.scrollTop;updateTocActive();tocSidebar.scrollTop=y}
+        },
+        // 排完了：每一条都对上、正文里也没有多出来的标题，就不用重做
+        matches:headings=>tocLinks.length===headings.length&&items.length===headings.length&&headings.every((h,i)=>tocLinks[i].h===h),
+        // 排完了还没跳的：靠近文末、下面一直不够一屏的，和途中没对上的。后一种很少见：
+        // 它一定在前后两条对上了的中间，从那里面挑同级、文字开头结尾重合最多的（公式的源码和排好的字不一样，不能要求全等）
+        settle(){
+            if(!want)return;
+            const {item}=want;
+            if(!item.h){
+                const at=items.indexOf(item),index=x=>tocLinks.findIndex(y=>y.h===x.h),text=item.link.textContent.trim();
+                let a=at,b=at,best=-1;
+                while(a>=0&&!items[a].h)a--;
+                while(b<items.length&&!items[b].h)b++;
+                for(const {h} of tocLinks.slice(a<0?0:index(items[a])+1,b<items.length?index(items[b]):undefined)){
+                    if(h.tagName!==item.level)continue;
+                    const s=h.textContent.trim();let p=0,q=0;
+                    while(p<s.length&&s[p]===text[p])p++;
+                    while(q<s.length-p&&s.at(-1-q)===text.at(-1-q))q++;
+                    if(p+q>best){best=p+q;item.h=h}
+                }
+            }
+            go(false,true);want=null;
+        }
+    };
+}
 const optionalLoads=new Map();
 async function loadModule(url,test) {
     if(test())return true;

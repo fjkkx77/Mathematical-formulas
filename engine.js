@@ -25,7 +25,7 @@
         const SLICE_MS = 32, BATCH_MS = 10, MAX_BATCH_MS = 55;
         let MIN_BATCH_CHARS = 16 * 1024;
         const MAX_FLUSH_CHARS = 64 * 1024;   // 一次最多挂这么多。加了等帧之后 64K 比 128K 总时长和最长任务都好（2026-11-02 实测）
-        const APP_BUILD = '2026-12-30';   // 改 index.html 上线时手动改，真机靠它认版本
+        const APP_BUILD = '2026-12-31';   // 改 index.html 上线时手动改，真机靠它认版本
         const MIN_CHUNKED_CHARS = 32 * 1024;
         // ================= 让「^ 开头」的规则在 Safari 上只看开头 =================
         // 2026-12-30：Safari 内核打开 2.5 MB 的文档，第一屏出来之前就整页冻住几分钟；同一份在 Chrome 上没事。
@@ -186,8 +186,10 @@
             // 也不切在空行块前面：空行本来什么都不输出，切在它前面，这一片就以「后面没有空行的段落」结尾，
             // renderChunked 的探针会被当成段落续行吞进去、判成不干净，反复并批（2026-10-31 量到几秒的长任务）。切在空行后面。
             const pieces = [], glue = new Set();   // glue：这一片是上一片那个长段落的下半截
+            const heads = [];   // 1~4 级标题，各在第几片：排版一开始就先列出目录（startEarlyToc）
             let from = 0, fromToken = 0;
             const add = (to, toToken) => {
+                for (let k = fromToken; k < toToken; k++) collectHeads(top[k], pieces.length, heads);
                 const text = src.slice(from, to), solid = text.length > LONG_PARAGRAPH && top.slice(fromToken, toToken).filter(t => t.type !== 'space');
                 if (solid && solid.length === 1 && solid[0].type === 'paragraph') splitLongParagraph(text).forEach((part, k) => { if (k) glue.add(pieces.length); pieces.push(part); });
                 else pieces.push(text);
@@ -200,7 +202,7 @@
             }
             add(src.length, top.length);
             if (pieces.length < 2) return null;
-            return { pieces, defs, glue };
+            return { pieces, defs, glue, heads, lexer };
         }
         // 引用式链接 [文字][名字] 的定义可能写在别的批里：每批开头补上「这一批里出现过的名字」对应的定义（定义本身不显示任何东西）。
         // 只补用得到的：全补的话 5000 个定义的文档每批都要把 167 KB 的定义重新解析一遍（审查查出）。
@@ -304,7 +306,7 @@
         // 每次让出之后看一眼，内容一长到够得着就跳过去，之后的内容都挂在下面、不会再把它挤走。
         // 渲染期间人自己滑过（userScrolledReadSince）就不替他跳了。只在让出之后看：那时浏览器刚排完版，读 scrollHeight 不用现排。
         // skipMermaid：渲染到页面外的容器里时先不画图（Mermaid 要量尺寸，得挂上页面再画），由调用方换上之后再画
-        async function renderChunked({ pieces, defs, glue = new Set() }, target, stale, restore, skipMermaid) {
+        async function renderChunked({ pieces, defs, glue = new Set(), heads, lexer }, target, stale, restore, skipMermaid) {
             let restorePending = !!restore;
             const startedAt = performance.now();
             const tryRestore = (final) => {
@@ -330,12 +332,16 @@
             // 人滑近已挂内容的末尾时立刻挂（nearEnd），不让人等；这条同时保证第一屏排满。
             const pane = restore ? restore.pane : (vRead.contains(target) ? vRead : null);
             let pendingNodes=0;let pending = document.createDocumentFragment(), pendingChars = 0, mountedChars = 0, flushes = 0, lastFlushAt = 0;
+            const toc = target === readerContent && heads?.length && heads.length <= EARLY_TOC_MAX ? startEarlyToc(heads, lexer) : null;
+            let readyTo = 0;   // 已经放进 pending 的是前几片
             const flush = () => {
                 if (!pendingChars || stale()) return;
+                const found = toc && [...pending.querySelectorAll('h1, h2, h3, h4')];
                 target.appendChild(pending);
                 if (!flushes) renderChunked.firstAt = performance.now();
                 pendingNodes=0;flushes++; mountedChars += pendingChars; pendingChars = 0; lastFlushAt = performance.now();
                 pending = document.createDocumentFragment();
+                toc?.mounted(found, readyTo);
             };
             renderChunked.flushNow = flush;   // 点页内锚点时用：目标可能已经解析好、还没挂上页面
             const nearEnd = () => !!pane && pane.scrollHeight - pane.scrollTop - pane.clientHeight < pane.clientHeight * 3;
@@ -415,6 +421,8 @@
                 if (convertMermaid(box)) hasMermaid = true;
                 pendingNodes+=box.getElementsByTagName('*').length;while (box.firstChild) pending.appendChild(box.firstChild);
                 pendingChars += text.length;readingProgress(target,text.length);
+                readyTo = i;
+                if (toc?.wants(readyTo)) flush();   // 目录里点的那一节排好了，不等攒够
                 // 上一次挂的还没画出来就不挂下一次：让出很快时几次挂载会叠进同一帧，变成一次大排版，单次上限等于没用（2026-11-02 时间线实测）
                 // 数学排版、代码高亮会把几行文字展开成上千个元素。
                 // 连续挂载前让上一批完成绘制，避免几批叠成一次长排版。
